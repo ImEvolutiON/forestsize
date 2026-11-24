@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import time
+from itertools import batched
 from sbi.neural_nets import posterior_nn
 from torch.utils.data import Dataset, DataLoader
 from forestsize.simulation import SumStat
@@ -44,18 +45,18 @@ class EcoEvoModel(torch.nn.Module):
     
 
 
-def ModelTraining(n_train=100, n_val=20, *, n_workers=0, batch_size=8, prefetch_factor=2, benchmark_run=False):
+def ModelTraining(n_train=100, validation_epoch=5, *, n_workers=0, batch_size=8, prefetch_factor=2, loss_csv_path = "npe_losses.csv", benchmark_run=False):
     
     if type(n_train) is not int or n_train < 1:
         raise ValueError("n_train must be a positive integer")
-    if type(n_val) is not int or n_val < 1:
-        raise ValueError("n_val must be a positive integer")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     if type(n_workers) is not int or n_workers < 0:
-        raise ValueError("n_workers must be a non-negative integer")
+        raise ValueError("n_workers must be a positive integer")
     if n_workers > 0 and (type(prefetch_factor) is not int or prefetch_factor < 1):
         raise ValueError("prefetch_factor must be positive when workers are used")
+    if type(validation_epoch) is not int or validation_epoch < 1:
+        raise ValueError("validation_epoch must be a positive integer")
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
@@ -111,19 +112,20 @@ def ModelTraining(n_train=100, n_val=20, *, n_workers=0, batch_size=8, prefetch_
     
 
     # Initiate Datasets
-    val_ids = range(1, 2*n_val, 2)
+    val_ids = range(1, 2 * (n_train // 5), 2)
+    
     val_dataset = SimDataset(val_ids)
     
-    # DataLoader    
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        num_workers=n_workers,
-        shuffle=False,
-        drop_last=False,
-        collate_fn=list,
-        prefetch_factor=prefetch_factor if n_workers > 0 else None)
-    
+    val_loader = batched(
+        DataLoader(
+            val_dataset,
+            batch_size=None,
+            num_workers=n_workers,
+            shuffle=False,
+            collate_fn=tuple,
+            prefetch_factor=prefetch_factor if n_workers > 0 else None),
+        batch_size
+        )
      
     # Initialise best val
     best_val_embSAD = float("inf")
@@ -141,31 +143,29 @@ def ModelTraining(n_train=100, n_val=20, *, n_workers=0, batch_size=8, prefetch_
     
     train_dataset = SimDataset(train_ids)
         
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        num_workers=n_workers,
-        shuffle=True,
-        drop_last=False, # A VOIR SI JE DOIS DROP LE BATCH INCOMPLET
-        collate_fn=list,
-        prefetch_factor=prefetch_factor if n_workers > 0 else None)
+    train_loader = batched(
+            DataLoader(
+                train_dataset,
+                batch_size=None,
+                num_workers=n_workers,
+                shuffle=False,
+                collate_fn=tuple,
+                prefetch_factor=prefetch_factor if n_workers > 0 else None),
+            batch_size
+            )
+    
+    loss_history = []
     
     if benchmark_run:
-        first_batch_wait = 0.0 # initiate time spent for the first batch and initiating workers
-        later_batches_wait = 0.0 # initiate time spent for remaining batches (sum of batch_wait)
-        batches_received = 0 # count batches already delivered to the training loop
-        batch_wait_started_at = time.perf_counter() # Start the request of the GPU
-        
+        batch_waits = []
+        batch_wait_started_at = time.perf_counter()
+            
     # Batch
-    for batch in train_loader:
+    for batch_number, batch in enumerate(train_loader, start=1):
         
         if benchmark_run:
-            batch_wait = time.perf_counter() - batch_wait_started_at # measure the wait for this delivered batch (batch_wait_started_at is reset at the end of the loop)
-            if batches_received == 0:
-                first_batch_wait = batch_wait # measure time spent for the first batch and initiating workers
-            else:
-                later_batches_wait += batch_wait # aggregate time spent for remaining batches
-            batches_received += 1 # count batches
+            batch_wait = time.perf_counter() - batch_wait_started_at
+            batch_waits.append(batch_wait)
                 
         batch = [simulation for simulation in batch if simulation is not None]
 
@@ -236,104 +236,131 @@ def ModelTraining(n_train=100, n_val=20, *, n_workers=0, batch_size=8, prefetch_
         loss_rawSAD_joint_embLTT = EcoEvo_rawSAD_joint_embLTT.loss(theta_scaled, (train_SAD, train_LTT)) # pass LTT -> EncoderLTT -> embedding (LTT) -> NPE posterior conditionned on embedding
         loss_rawSAD_joint_embLTT.backward() # compute gradient
         optim_rawSAD_joint_embLTT.step() # update weights of both networks
-
-
-        print(f"Train loss embedding SAD: {loss_embSAD.item():.4f} | "
-            f"Train loss embedding SAD + embedding LTT: {loss_embSAD_joint_embLTT.item():.4f} | "
-            f"Train loss raw SAD: {loss_rawSAD.item():.4f} | "
-            f"Train loss raw SAD + embedding LTT: {loss_rawSAD_joint_embLTT.item():.4f}")
         
+        
+        # Validation    
+        val_batch = None
+        if batch_number % validation_epoch == 0:
+            val_batch = next(val_loader, None)
+            
+        if val_batch is not None:
+            # Disable training behaviour of the models
+            EcoEvo_embSAD.eval()
+            EcoEvo_embSAD_joint_embLTT.eval()
+            EcoEvo_rawSAD.eval()
+            EcoEvo_rawSAD_joint_embLTT.eval()
+            
+            # Disable gradient computation during validation
+            with torch.no_grad():
+
+                # Data curations
+                theta, val_SAD, val_LTT = zip(*val_batch) # val_G, val_T,
+                
+                theta = torch.as_tensor(
+                    np.stack(theta),
+                    dtype=torch.float32,
+                    device=device)
+                theta_scaled = (theta-theta_mean)/theta_std
+            
+                val_SAD = torch.as_tensor(
+                    np.stack(val_SAD),
+                    dtype=torch.float32,
+                    device=device)
+                val_SAD = torch.log1p(val_SAD)
+            
+                val_LTT_padded = np.zeros((len(val_LTT), SAMPLE_SIZE), dtype=np.float32)
+                for line, ltt in enumerate(val_LTT):
+                    val_LTT_padded[line, :len(ltt)] = np.log1p(ltt)
+                val_LTT = torch.as_tensor(
+                    val_LTT_padded,
+                    dtype=torch.float32,
+                    device=device).unsqueeze(1)
+            
+                # Each loss is already the mean over this validation batch
+                val_loss_embSAD = EcoEvo_embSAD.loss(theta_scaled, val_SAD).item()
+                val_loss_embSAD_joint_embLTT = EcoEvo_embSAD_joint_embLTT.loss(theta_scaled, (val_SAD, val_LTT)).item()
+                val_loss_rawSAD = EcoEvo_rawSAD.loss(theta_scaled, val_SAD).item()
+                val_loss_rawSAD_joint_embLTT = EcoEvo_rawSAD_joint_embLTT.loss(theta_scaled, (val_SAD, val_LTT)).item()
+
+            # Record one point per model at this training batch number.
+            loss_history.append((
+                batch_number,
+                loss_embSAD.item(), loss_embSAD_joint_embLTT.item(),
+                loss_rawSAD.item(), loss_rawSAD_joint_embLTT.item(),
+                val_loss_embSAD, val_loss_embSAD_joint_embLTT,
+                val_loss_rawSAD, val_loss_rawSAD_joint_embLTT,
+            ))
+
+            print(f"Validation au batch {batch_number} | "
+                  f"embSAD={val_loss_embSAD:.4f} | "
+                  f"embSAD+embLTT={val_loss_embSAD_joint_embLTT:.4f} | "
+                  f"rawSAD={val_loss_rawSAD:.4f} | "
+                  f"rawSAD+embLTT={val_loss_rawSAD_joint_embLTT:.4f}")
+
+            if not benchmark_run:
+                # Save model weights when validation loss improves
+                if val_loss_embSAD < best_val_embSAD:
+                    best_val_embSAD = val_loss_embSAD
+                    torch.save(EcoEvo_embSAD.state_dict(), "best_embSAD.pt")            
+            
+                if val_loss_embSAD_joint_embLTT < best_val_embSAD_joint_embLTT:          
+                    best_val_embSAD_joint_embLTT = val_loss_embSAD_joint_embLTT
+                    torch.save(EcoEvo_embSAD_joint_embLTT.state_dict(), "best_embSAD_joint_embLTT.pt")
+            
+                if val_loss_rawSAD < best_val_rawSAD:
+                    best_val_rawSAD = val_loss_rawSAD
+                    torch.save(EcoEvo_rawSAD.state_dict(), "best_rawSAD.pt")
+            
+                if val_loss_rawSAD_joint_embLTT < best_val_rawSAD_joint_embLTT:
+                    best_val_rawSAD_joint_embLTT = val_loss_rawSAD_joint_embLTT
+                    torch.save(EcoEvo_rawSAD_joint_embLTT.state_dict(), "best_rawSAD_joint_embLTT.pt")
+                pass
+
+            EcoEvo_embSAD.train()
+            EcoEvo_embSAD_joint_embLTT.train()
+            EcoEvo_rawSAD.train()
+            EcoEvo_rawSAD_joint_embLTT.train()
+            
         if benchmark_run:
-            batch_wait_started_at = time.perf_counter() # start the next wait after training for next batch
-           
-    # Validation    
-    # Disable training behaviour of the models
-    EcoEvo_embSAD.eval()
-    EcoEvo_embSAD_joint_embLTT.eval()
-    EcoEvo_rawSAD.eval()
-    EcoEvo_rawSAD_joint_embLTT.eval()
-    
-    # Initialise cumulative validation losses
-    val_loss_embSAD = 0.0
-    val_loss_embSAD_joint_embLTT = 0.0
-    val_loss_rawSAD = 0.0
-    val_loss_rawSAD_joint_embLTT = 0.0
-    n_val_processed = 0
-    
-    # Disable gradient computation during validation
-    with torch.no_grad():
-        for batch in val_loader:
-            
-            # Data curations
-            theta, val_SAD, val_LTT = zip(*batch) # val_G, val_T,
-            val_SAD = torch.as_tensor(
-                np.stack(val_SAD),
-                dtype=torch.float32,
-                device=device)
-            val_SAD = torch.log1p(val_SAD)
-            
-            theta = torch.as_tensor(
-                np.stack(theta),
-                dtype=torch.float32,
-                device=device)
-            
-            theta_scaled = (theta-theta_mean)/theta_std
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            batch_wait_started_at = time.perf_counter() # Start wait of next batch
 
-            val_LTT_padded = np.zeros((len(val_LTT), SAMPLE_SIZE), dtype=np.float32)
-            
-            for line, ltt in enumerate(val_LTT):
-                val_LTT_padded[line, :len(ltt)] = np.log1p(ltt)
-            
-            val_LTT = torch.as_tensor(
-                val_LTT_padded,
-                dtype=torch.float32,
-                device=device).unsqueeze(1)
-            
-            # Compute the mean loss of each model on the current validation batch
-            loss_embSAD = EcoEvo_embSAD.loss(theta_scaled, val_SAD)
-            loss_embSAD_joint_embLTT = EcoEvo_embSAD_joint_embLTT.loss(theta_scaled, (val_SAD, val_LTT))
-            loss_rawSAD = EcoEvo_rawSAD.loss(theta_scaled, val_SAD)
-            loss_rawSAD_joint_embLTT = EcoEvo_rawSAD_joint_embLTT.loss(theta_scaled, (val_SAD, val_LTT))
-            
-            # Accumulate losses weighted by the number of simulations in the batch
-            n_batch = len(batch)
-            val_loss_embSAD += loss_embSAD.item() * n_batch
-            val_loss_embSAD_joint_embLTT += loss_embSAD_joint_embLTT.item() * n_batch
-            val_loss_rawSAD += loss_rawSAD.item() * n_batch
-            val_loss_rawSAD_joint_embLTT += loss_rawSAD_joint_embLTT.item() * n_batch
-            
-            n_val_processed += n_batch
         
-        if n_val_processed == 0:
-            raise RuntimeError("No validation simulation processed")
-        
-        # Mean losses over all validations
-        val_loss_embSAD /= n_val_processed
-        val_loss_embSAD_joint_embLTT /= n_val_processed
-        val_loss_rawSAD /= n_val_processed
-        val_loss_rawSAD_joint_embLTT /= n_val_processed
-        
-        print(f"Validation loss embedding SAD: {val_loss_embSAD:.4f}")
-        print(f"Validation loss embedding SAD + embedding LTT: {val_loss_embSAD_joint_embLTT:.4f}")
-        print(f"Validation loss raw SAD: {val_loss_rawSAD:.4f}")
-        print(f"Validation loss raw SAD + embedding LTT: {val_loss_rawSAD_joint_embLTT:.4f}")
-    
+
     if benchmark_run:
-        return first_batch_wait, later_batches_wait
+        print("Attente par batch train (s) : " +
+      " | ".join(f"{i}: {wait:.2f}" for i, wait in enumerate(batch_waits, 1)))
+
         
-    # Save model weights when validation loss improves
-    if val_loss_embSAD < best_val_embSAD:
-        best_val_embSAD = val_loss_embSAD
-        torch.save(EcoEvo_embSAD.state_dict(), "best_embSAD.pt")            
+    if loss_history:
+        from pathlib import Path
+        from matplotlib.figure import Figure
+
+        losses = np.asarray(loss_history)
+        np.savetxt(
+            loss_csv_path, losses, delimiter=",", comments="",
+            header="batch,train_embSAD,train_jointSAD,train_rawSAD,train_jointRaw,"
+                   "val_embSAD,val_jointSAD,val_rawSAD,val_jointRaw",
+        )
+
+        fig = Figure(figsize=(10, 7), layout="constrained")
+        axes = fig.subplots(2, 2, sharex=True)
+        titles = ("embSAD", "embSAD + embLTT", "rawSAD", "rawSAD + embLTT")
+
+        for i, ax in enumerate(axes.flat):
+            ax.plot(losses[:, 0], losses[:, 1 + i], "o-", label="Train")
+            ax.plot(losses[:, 0], losses[:, 5 + i], "s--", label="Validation")
+            ax.set_title(titles[i])
+
+        axes[0, 0].legend()
+        fig.supxlabel("Batch d’entraînement")
+        fig.supylabel("Perte moyenne du batch")
+        fig.savefig(Path(loss_csv_path).with_suffix(".png"))
         
-    if val_loss_embSAD_joint_embLTT < best_val_embSAD_joint_embLTT:
-        best_val_embSAD_joint_embLTT = val_loss_embSAD_joint_embLTT
-        torch.save(EcoEvo_embSAD_joint_embLTT.state_dict(), "best_embSAD_joint_embLTT.pt")
-    
-    if val_loss_rawSAD < best_val_rawSAD:
-        best_val_rawSAD = val_loss_rawSAD
-        torch.save(EcoEvo_rawSAD.state_dict(), "best_rawSAD.pt")
+        print(f"CSV écrit dans {Path(loss_csv_path).resolve()}", flush=True)
+        print(f"PNG écrit dans {Path(loss_csv_path).with_suffix('.png').resolve()}", flush=True)
         
-    if val_loss_rawSAD_joint_embLTT < best_val_rawSAD_joint_embLTT:
-        best_val_rawSAD_joint_embLTT = val_loss_rawSAD_joint_embLTT
-        torch.save(EcoEvo_rawSAD_joint_embLTT.state_dict(), "best_rawSAD_joint_embLTT.pt")
+        
+    if benchmark_run:
+        return batch_waits[0], sum(batch_waits[1:])

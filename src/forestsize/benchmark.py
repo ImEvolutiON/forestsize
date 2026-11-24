@@ -1,186 +1,245 @@
-import subprocess
 import sys
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-
+import subprocess
+import gc
 import psutil
-
-
-# Valeur utilisée quand tu lances toi-même la campagne depuis le terminal.
-trial_config = None
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--trial"]:
-    # Ici, on est dans le processus chargé d'un seul essai.
-    if len(sys.argv) != 9:
-        raise ValueError("Sept valeurs sont attendues après --trial")
-
-    trial_config = {
-        "cpus": int(sys.argv[2]),
-        "workers": int(sys.argv[3]),
-        "batch_size": int(sys.argv[4]),
-        "prefetch": None if sys.argv[5] == "None" else int(sys.argv[5]),
-        "ram_reserved": float(sys.argv[6]),
-        "n_train": int(sys.argv[7]),
-        "n_val": int(sys.argv[8]),
-    }
-
-    process = psutil.Process()
-    allowed_cpus = sorted(process.cpu_affinity())
-    requested_cpus = trial_config["cpus"]
-
-    # Sur cluster, partir des CPU déjà accessibles dans l'allocation.
-    if not 1 <= requested_cpus <= len(allowed_cpus):
-        raise ValueError(
-            f"{requested_cpus} CPU demandés, {len(allowed_cpus)} accessibles"
-        )
-
-    # Appliquer la limite avant l'import de PyTorch et la création des workers.
-    process.cpu_affinity(allowed_cpus[:requested_cpus])
-
-
 import torch
-from forestsize.inference import ModelTraining
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from pympler.asizeof import asizeof
+from forestsize.simulation import SumStat
+from forestsize.parameters import SAMPLE_SIZE
 
-def monitor_ram(stop, interval=0.5):
-    parent = psutil.Process() # running process
+
+
+def monitor_ram(stop):
+    parent = psutil.Process()
     metric = "pss" if sys.platform.startswith("linux") else "uss"
     peak_bytes = None
-    
-    while True: # until main process ends
-        processes = [parent, *parent.children(recursive=True)] # create a list of workers ids to sum their memory usage (linked to parent = main process)
+
+    previous_cpu_s = {}                   # Last CPU reading for each observed process.
+    total_cpu_s = 0.0                     # CPU seconds consumed by the parent and its workers.
+    started_at = time.perf_counter()       # Wall-clock start of the monitoring period.
+    first_sample = True                   # Use existing processes as the starting baseline.
+    final_sample = False                  # Take one last reading after training ends.
+
+    while True:
         total_bytes = 0
         complete_sample = True
-        
-        for process in processes:
+
+        for process in [parent, *parent.children(recursive=True)]:
             try:
-                info = process.memory_full_info() # get worker statistics
-                worker_bytes = getattr(info, metric)
-                total_bytes += worker_bytes
-            except (psutil.NoSuchProcess):
+                key = (process.pid, process.create_time())  # Identify this process even if its PID is reused.
+                times = process.cpu_times()
+                current_cpu_s = times.user + times.system  # CPU seconds since this process started.
+
+                if key in previous_cpu_s:
+                    total_cpu_s += current_cpu_s - previous_cpu_s[key]
+                elif not first_sample:
+                    total_cpu_s += current_cpu_s           # Include work done before a new worker's first reading.
+
+                previous_cpu_s[key] = current_cpu_s
+                total_bytes += getattr(process.memory_full_info(), metric)
+
+            except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, AttributeError):
                 complete_sample = False
-                break
-            
-        if complete_sample:
-            if peak_bytes is None or total_bytes > peak_bytes:
-                peak_bytes = total_bytes
-                
-        if stop.wait(interval):
-            break
-        
-    peak_mib = None if peak_bytes is None else peak_bytes / 2**20
-    
-    return metric.upper(), peak_mib
+                continue
 
-def benchmark(cpu_counts, worker_counts, batch_sizes, ram_reserved, prefetch_factors, *, n_train, n_val):
+        if complete_sample and (peak_bytes is None or total_bytes > peak_bytes):
+            peak_bytes = total_bytes
+
+        first_sample = False
+        if final_sample:
+            break
+        final_sample = stop.wait(0.5)
+
+    mean_cpus = total_cpu_s / (time.perf_counter() - started_at)
+    peak_ram_mib = None if peak_bytes is None else peak_bytes / 2**20
+    return metric.upper(), peak_ram_mib, mean_cpus
+
+
+
+def benchmark_one_sim(sim_id=0):
+    start = time.perf_counter()
+    theta, G, T, SAD, LTT, seeds = SumStat(sim_id)
+    print(f"Simulation {sim_id} : {time.perf_counter() - start:.3f} s")
+
+    print(f"theta : RAM ≈ {asizeof(theta) / 2**20:.3f} Mio | entrée GPU float32 = {theta.size * 4 / 2**20:.3f} Mio")
+    print(f"G     : RAM ≈ {asizeof(G) / 2**20:.3f} Mio | GPU = 0")
+    print(f"T     : RAM ≈ {asizeof(T) / 2**20:.3f} Mio | GPU = 0")
+    print(f"SAD   : RAM ≈ {(SAD.base.nbytes + sys.getsizeof(SAD)) / 2**20:.3f} Mio | entrée GPU float32 = {SAD.size * 4 / 2**20:.3f} Mio")
+    print(f"LTT   : RAM ≈ {asizeof(LTT) / 2**20:.3f} Mio | entrée GPU après padding = {SAMPLE_SIZE * 4 / 2**20:.3f} Mio")
+    print(f"seeds : RAM ≈ {asizeof(seeds) / 2**20:.3f} Mio | GPU = 0")
+    
+
+
+
+def benchmark_mean_sim(sim_ids):
+    
+    total_time = ram_theta = ram_G = ram_T = ram_SAD = ram_LTT = ram_seeds = 0
+    gpu_theta = gpu_SAD = gpu_LTT = 0
+    
+    for sim_id in range(0, 2 * sim_ids, 2):
+        started_at = time.perf_counter()
+        theta, G, T, SAD, LTT, seeds = SumStat(sim_id)
+        total_time += time.perf_counter() - started_at
+        
+        ram_theta += asizeof(theta)
+        ram_G += asizeof(G)
+        ram_T += asizeof(T)
+        ram_SAD += SAD.base.nbytes + sys.getsizeof(SAD)
+        ram_LTT += asizeof(LTT)
+        ram_seeds += asizeof(seeds)
+        
+        gpu_theta += theta.size * 4 # float32
+        gpu_SAD += SAD.size * 4 # float32
+        gpu_LTT += SAMPLE_SIZE * 4 # float32
+        
+        del theta, G, T, SAD, LTT, seeds
+        gc.collect()
+
+    print(f"{sim_ids} simulations | temps moyen = {total_time / sim_ids:.3f} s")
+    print(f"theta : RAM moyenne ≈ {ram_theta / sim_ids / 2**20:.3f} Mio | entrée GPU = {gpu_theta / sim_ids / 2**20:.3f} Mio")
+    print(f"G     : RAM moyenne ≈ {ram_G / sim_ids / 2**20:.3f} Mio | GPU = 0")
+    print(f"T     : RAM moyenne ≈ {ram_T / sim_ids / 2**20:.3f} Mio | GPU = 0")
+    print(f"SAD   : RAM moyenne ≈ {ram_SAD / sim_ids / 2**20:.3f} Mio | entrée GPU = {gpu_SAD / sim_ids / 2**20:.3f} Mio")
+    print(f"LTT   : RAM moyenne ≈ {ram_LTT / sim_ids / 2**20:.3f} Mio | entrée GPU = {gpu_LTT / sim_ids / 2**20:.3f} Mio")
+    print(f"seeds : RAM moyenne ≈ {ram_seeds / sim_ids / 2**20:.3f} Mio | GPU = 0")
+
+
+
+
+def benchmark_several_sim(sim_ids):
+    
+    total_time = ram_theta = ram_G = ram_T = ram_SAD = ram_LTT = ram_seeds = 0
+    gpu_theta = gpu_SAD = gpu_LTT = 0
+    
+    for sim_id in range(0, 2 * sim_ids, 2):
+        started_at = time.perf_counter()
+        theta, G, T, SAD, LTT, seeds = SumStat(sim_id)
+        total_time += time.perf_counter() - started_at
+        
+        ram_theta += asizeof(theta)
+        ram_G += asizeof(G)
+        ram_T += asizeof(T)
+        ram_SAD += SAD.base.nbytes + sys.getsizeof(SAD)
+        ram_LTT += asizeof(LTT)
+        ram_seeds += asizeof(seeds)
+
+        gpu_theta += theta.size * 4 # float32
+        gpu_SAD += SAD.size * 4 # float32
+        gpu_LTT += SAMPLE_SIZE * 4 # float32
+        
+        cumulative_ram = ram_theta + ram_G + ram_T + ram_SAD + ram_LTT + ram_seeds
+        
+        print(f"{cumulative_ram}")
+        
+        del theta, G, T, SAD, LTT, seeds
+        gc.collect()
+
+    print(f"{sim_ids} simulations produites successivement en {total_time:.3f} s")
+    print(f"theta cumulés ≈ {ram_theta / 2**20:.3f} Mio")
+    print(f"G cumulés     ≈ {ram_G / 2**20:.3f} Mio")
+    print(f"T cumulés     ≈ {ram_T / 2**20:.3f} Mio")
+    print(f"SAD cumulés   ≈ {ram_SAD / 2**20:.3f} Mio")
+    print(f"LTT cumulés   ≈ {ram_LTT / 2**20:.3f} Mio")
+    print(f"seeds cumulés ≈ {ram_seeds / 2**20:.3f} Mio")
+
+
+
+def benchmark_trial(cpus, workers, batch_size, prefetch, n_train, validation_epoch):
+    process = psutil.Process()
+    allowed_cpus = sorted(process.cpu_affinity())
+
+    if not 1 <= cpus <= len(allowed_cpus):
+        raise ValueError(f"{cpus} CPU demandés, {len(allowed_cpus)} accessibles")
+
+    process.cpu_affinity(allowed_cpus[:cpus])
+    
+    from forestsize.inference import ModelTraining
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("Aucun GPU disponible")
+
+    prefetch = prefetch if workers > 0 else None
+    print(f"CPU={cpus} | workers={workers} | batch={batch_size} | prefetch={prefetch}", flush=True)
+
+    torch.manual_seed(123456)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+
+    stop = Event()  # Tells the RAM monitor when the trial is over.
+
+    with ThreadPoolExecutor(max_workers=1) as monitor:
+        ram_result = monitor.submit(monitor_ram, stop)  # Start sampling RAM in the background.
+
+        try:
+            start = time.perf_counter()
+            first_wait, later_wait = ModelTraining(
+                n_train=n_train,
+                validation_epoch=validation_epoch,
+                n_workers=workers,
+                batch_size=batch_size,
+                prefetch_factor=prefetch,
+                benchmark_run=True,
+                loss_csv_path=f"loss_cpu{cpus}_w{workers}_b{batch_size}_p{prefetch}_n{n_train}_v{validation_epoch}.csv",
+            )
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter() - start
+        finally:
+            stop.set()  # Also stop the monitor if training raises an exception.
+
+        ram_metric, peak_ram_mib, mean_cpus = ram_result.result()
+        
+    reserved_cpus = os.getenv("SLURM_CPUS_PER_TASK", "hors Slurm")
+    ram_display = "indisponible" if peak_ram_mib is None else f"{peak_ram_mib:.0f} Mio ({ram_metric})"
+    
+    print(
+        f"durée train+val={elapsed:.2f} s | "
+        f"débit global={n_train / elapsed:.3f} simulations train/s | "
+        f"attente premier batch={first_wait:.2f} s | "
+        f"attente autres batches={later_wait:.2f} s | "
+        f"CPU réservés Slurm={reserved_cpus} | "
+        f"CPU autorisés={cpus} | "
+        f"CPU utilisés en moyenne≈{mean_cpus:.2f} ({100 * mean_cpus / cpus:.1f} % des autorisés) | "
+        f"pic RAM observé={ram_display} | "
+        f"pic VRAM réservée={torch.cuda.max_memory_reserved() / 2**20:.1f} Mio",
+        flush=True,
+    )
+    
+    
+def benchmark(cpu_counts, worker_counts, batch_sizes, prefetch_factors, *, n_train, validation_epoch):
     for cpus in cpu_counts:
         for workers in worker_counts:
             for batch_size in batch_sizes:
-                factors = prefetch_factors if workers > 0 else [None]
-                for prefetch in factors:
-                    
-                    if type(batch_size) is not int or batch_size < 1:
-                        raise ValueError("Error batch_size is less than 1")            
-                    if type(n_train) is not int or n_train < 1:
-                        raise ValueError("Error n_train is less than 1")
-                    if type(n_val) is not int or n_val < 1:
-                        raise ValueError("Error n_val is less than 1")
-                        
-                    if trial_config is None:
-                        subprocess.run(
-                            [
-                                sys.executable, __file__, "--trial",
-                                str(cpus), str(workers), str(batch_size),
-                                str(prefetch), str(ram_reserved),
-                                str(n_train), str(n_val),
-                            ],
-                            check=True,
-                        )
-                        continue
-                    
-                    train_batches = (n_train + batch_size - 1) // batch_size
-                
-                    print(f"CPU logiques autorisés : {cpus} | "
-                          f"workers : {workers} | "
-                          f"batch : {batch_size} | "
-                          f"budget RAM envisagé : {ram_reserved} Gio | "
-                          f"simulations train/val : {n_train}/{n_val} | "
-                          f"mises à jour par NPE : {train_batches}")
-                    
-                    torch.manual_seed(123456)
-                    if not torch.cuda.is_available():
-                        raise RuntimeError("No GPU available")
-                    torch.cuda.synchronize()
-                    torch.cuda.reset_peak_memory_stats()
-                    
-                    stop = threading.Event()
-                    
-                    with ThreadPoolExecutor(max_workers=1) as observer:
-                        
-                        ram_monitor = observer.submit(monitor_ram, stop)
-                    
-                        training_call_start = time.perf_counter()
-                        
-                        try:
-                           first_batch_wait, later_batches_wait =  ModelTraining(
-                                                                        n_train=n_train,
-                                                                        n_val=n_val,
-                                                                        n_workers=workers,
-                                                                        batch_size=batch_size,
-                                                                        prefetch_factor=prefetch,
-                                                                        benchmark_run=True)
-                           torch.cuda.synchronize()
-                        
-                           training_call_s = time.perf_counter() - training_call_start
-                        
-                        finally:
-                            stop.set()
-                        ram_metric, peak_ram_mib = ram_monitor.result()
-                        
-                    vram_allocated_mib = torch.cuda.max_memory_allocated() / 2**20
-                    vram_reserved_mib = torch.cuda.max_memory_reserved() / 2**20
+                for prefetch in (prefetch_factors if workers > 0 else [0]):
+                    subprocess.run(
+                        [
+                            sys.executable, __file__,
+                            str(cpus), str(workers), str(batch_size),
+                            str(prefetch), str(n_train), str(validation_epoch),
+                        ],
+                        check=True,
+                    )
 
-                    if peak_ram_mib is None:
-                        ram_text = "indisponible"
-                    else:
-                        ram_text = f"{peak_ram_mib:.1f} Mio ({ram_metric})"
 
-                    print(
-                        f"prefetch={prefetch} | "
-                        f"entraînement + validation={training_call_s:.2f} s | "
-                        f"débit de bout en bout={n_train / training_call_s:.3f} simulations train/s | "
-                        f"pic RAM observé={ram_text} | "
-                        f"pic VRAM allouée={vram_allocated_mib:.1f} Mio | "
-                        f"pic VRAM réservée={vram_reserved_mib:.1f} Mio | "
-                        f"attente premier batch={first_batch_wait:.2f} s | "
-                        f"attente batches suivants (somme)={later_batches_wait:.2f} s"
-                    )          
-                
-
+# MESURER LES TAILLES DES EMBEDINGS AUSSI + maybe déplacer l'embedding ou le calcul de la likelihood exacte
+# directement dans le worker permettrait de réduire la RAM et on del G et T à la fin ?
+# SumStat renverrait donc SAD embSAD etc...
 
 
 if __name__ == "__main__":
-    if trial_config is None:
-        # Tu as lancé benchmark.py toi-même : parcourir la grille demandée.
+    if len(sys.argv) > 1:
+        benchmark_trial(*map(int, sys.argv[1:]))
+    else:
         benchmark(
-            cpu_counts=[2, 4],
+            cpu_counts=[2],
             worker_counts=[1, 2],
             batch_sizes=[2, 4],
-            ram_reserved=32,
-            n_train=128,
-            n_val=32,
             prefetch_factors=[1, 2],
-        )
-    else:
-        # Ce processus a été lancé pour UNE combinaison précise.
-        benchmark(
-            cpu_counts=[trial_config["cpus"]],
-            worker_counts=[trial_config["workers"]],
-            batch_sizes=[trial_config["batch_size"]],
-            ram_reserved=trial_config["ram_reserved"],
-            n_train=trial_config["n_train"],
-            n_val=trial_config["n_val"],
-            prefetch_factors=[trial_config["prefetch"]],
+            n_train=16,
+            validation_epoch=4,
         )
