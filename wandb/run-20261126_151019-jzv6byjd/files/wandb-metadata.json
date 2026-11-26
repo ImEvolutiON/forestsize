@@ -1,0 +1,29 @@
+{
+  "os":  "Linux-6.17.0-1032-oem-x86_64-with-glibc2.43",
+  "python":  "CPython 3.13.5",
+  "startedAt":  "2026-11-26T14:10:19.988720Z",
+  "program":  "<python with no main file>",
+  "git":  {
+    "remote":  "git@github.com:ImEvolutiON/forestsize.git",
+    "commit":  "e3205b38693637d3f62b5ce55e13c0b0ee36541e"
+  },
+  "email":  "imevolutionmodding@gmail.com",
+  "root":  "/home/theo/PhD/ForestSize/forestsize",
+  "host":  "umr5558-eqec-5cg5383h2z",
+  "executable":  "/home/theo/PhD/ForestSize/forestsize/.venv/bin/python",
+  "cpu_count":  12,
+  "cpu_count_logical":  14,
+  "disk":  {
+    "/":  {
+      "total":  "97829425152",
+      "used":  "82281869312"
+    }
+  },
+  "memory":  {
+    "total":  "15627780096"
+  },
+  "cpu":  {
+    "model":  "Intel(R) Core(TM) Ultra 7 265U"
+  },
+  "writerId":  "01a21831-64dc-75fe-a7d5-f813e4b2b24b"
+}

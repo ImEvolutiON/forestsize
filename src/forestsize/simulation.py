@@ -119,7 +119,7 @@ def SumStat(sim_id):
                 raise ValueError("Invalid Abundance")
 
             SAD = ecophylo.getSAD(T, method="exact")
-            LTT = np.array(ecophylo.getLTT(T).get("time"), dtype=np.float64)
+            LTT = np.array(ecophylo.getLTT(T).get("age"), dtype=np.float64)
 
             return theta, G, T, SAD, LTT, seeds
 

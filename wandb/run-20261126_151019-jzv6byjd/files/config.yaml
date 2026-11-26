@@ -1,0 +1,87 @@
+_wandb:
+    value:
+        cli_version: 0.31.2
+        e:
+            01a21831-64dc-75fe-a7d5-f813e4b2b24b:
+                cpu:
+                    model: Intel(R) Core(TM) Ultra 7 265U
+                cpu_count: 12
+                cpu_count_logical: 14
+                disk:
+                    /:
+                        total: "97829425152"
+                        used: "82281869312"
+                email: imevolutionmodding@gmail.com
+                executable: /home/theo/PhD/ForestSize/forestsize/.venv/bin/python
+                git:
+                    commit: e3205b38693637d3f62b5ce55e13c0b0ee36541e
+                    remote: git@github.com:ImEvolutiON/forestsize.git
+                host: umr5558-eqec-5cg5383h2z
+                memory:
+                    total: "15627780096"
+                os: Linux-6.17.0-1032-oem-x86_64-with-glibc2.43
+                program: <python with no main file>
+                python: CPython 3.13.5
+                root: /home/theo/PhD/ForestSize/forestsize
+                startedAt: "2026-11-26T14:10:19.988720Z"
+                writerId: 01a21831-64dc-75fe-a7d5-f813e4b2b24b
+        m: []
+        python_version: 3.13.5
+        t:
+            "1":
+                - 1
+                - 5
+                - 53
+            "2":
+                - 1
+                - 5
+                - 53
+            "3":
+                - 1
+                - 2
+                - 16
+                - 61
+            "4": 3.13.5
+            "5": 0.31.2
+            "12": 0.31.2
+            "13": linux-x86_64
+batch_size:
+    value: 8
+device:
+    value: cpu
+flow:
+    value: maf_rqs
+hidden_features:
+    value: 50
+learning_rate:
+    value: 0.0005
+n_train:
+    value: 32
+n_workers:
+    value: 0
+num_bins:
+    value: 10
+num_transforms:
+    value: 5
+prefetch_factor:
+    value: 2
+sample_size:
+    value: 50000
+theta_mean:
+    value:
+        - -5
+        - 10.349489212036133
+        - 10.349489212036133
+        - 10.349489212036133
+theta_std:
+    value:
+        - 1.154700517654419
+        - 3.262324094772339
+        - 3.262324094772339
+        - 3.262324094772339
+validation:
+    value: false
+z_score_theta:
+    value: manual_prior
+z_score_x:
+    value: none

@@ -5,7 +5,7 @@ import sys
 
 MASTER_SEED = 123456
 SAMPLE_SIZE = 50000
-CHANGETIMES = [[0, 98, 677]]
+CHANGETIMES = [[0, 300, 677]]
 
 def sample_parameters(sim_id):
     
