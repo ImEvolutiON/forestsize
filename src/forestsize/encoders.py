@@ -11,8 +11,8 @@ class EncoderSAD(torch.nn.Module):
     
     See Tran et al. (2024)
     
-    log1p (in modeltraining) --> Nekola et al 2008 Artifications in the Log-transofrmation of Species Abundance Distributions 
-    Ne pas normaliser car on perd l'information de la richesse 
+    log1p (in modeltraining) --> Nekola et al 2008 Artifications in the Log-transorfmation of Species Abundance Distributions 
+    Ne pas normaliser car on perd l'information de la richesse
     """
     
     def __init__(self):

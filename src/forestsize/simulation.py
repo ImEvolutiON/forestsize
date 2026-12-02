@@ -121,7 +121,7 @@ def SumStat(sim_id):
             SAD = ecophylo.getSAD(T, method="exact")
             LTT = np.array(ecophylo.getLTT(T).get("age"), dtype=np.float64)
 
-            return theta, G, T, SAD, LTT, seeds
+            return theta, SAD, LTT, seeds #, G, T,
 
         except Exception as error:
             last_error = error

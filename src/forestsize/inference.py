@@ -24,7 +24,7 @@ class SimDataset(Dataset):
                 
         if any(level is None for level in (theta, G, T, SAD, LTT)):
             raise RuntimeError(f"Incomplete simulation: sim_id={sim_id}")
-                
+        
         return theta, SAD, LTT#, G, T, 
 
 
@@ -83,7 +83,7 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=2, 
         num_transforms=5,     #default
         num_bins=10)          #default
 
-    theta_init = torch.zeros((1, 4), device=device)
+    theta_init = torch.zeros((1, 7), device=device)
     embSAD_init = torch.zeros((1, 64), device=device)
     embSAD_joint_embLTT_init = torch.zeros((1, 128), device=device)
     rawSAD_init = torch.zeros((1, SAMPLE_SIZE), device=device)
@@ -202,7 +202,7 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=2, 
         # Data curation
         train_SAD = torch.as_tensor(
             np.stack(train_SAD),
-            dtype=torch.float32,
+            dtype=torch.float32, #INT ??????
             device=device)
             # each SAD_i NumPy array of shape (SAMPLE_SIZE,)
             # np.stack(SAD) combines them into a single array of shape
@@ -215,7 +215,7 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=2, 
             dtype=torch.float32,
             device=device)
         
-        theta_scaled = (theta-theta_mean)/theta_std
+        theta_scaled = (theta-theta_mean)/theta_std # COMMENTAIRE IMPORTANT
 
         train_LTT_padded = np.zeros((len(train_LTT), SAMPLE_SIZE), dtype=np.float32)
         for line, ltt in enumerate(train_LTT):
