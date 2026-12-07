@@ -16,3 +16,14 @@ slurm-*.out
 slurm-*.err
 .venv-amd/
 wandb/
+
+# Trained models
+*.pt
+
+# Effective prior
+effective_prior*.npy
+n_accepted.npy
+theta_standardization.npz
+
+# Weights & Biases artifacts
+artifacts/

@@ -8,6 +8,7 @@ SAMPLE_SIZE = 50000
 time_slices = [[0, 21000, 3.3e6, 13.9e6, 33.7e6, 66e6]] # time slices are recovered from climate houses
 gen_time = 52
 CHANGETIMES = (np.array(time_slices) / gen_time).tolist()
+TMRCA_MAX = 250_000_000.0
 
 n_max = np.log10(17.8e6 * 262900) # SAm surface * density of trees
 n_max_past = n_max # Let's say that limit sup stayed the same
@@ -28,16 +29,7 @@ def sample_parameters(sim_id):
     theta = np.array([MU, N0, N1, N2, N3, N4, N5], dtype = np.float64)
     
     com_size = [[10**N0, 10**N1, 10**N2, 10**N3, 10**N4, 10**N5]]
-    
-    if min(com_size[0]) < SAMPLE_SIZE:
-        log_writer(
-            error_type="Invalid Prior : Ne(t) contains a value smaller than the sampling size",
-            master_seed = MASTER_SEED,
-            sim_id = sim_id,
-            theta = theta)
         
-        return None, SAMPLE_SIZE, CHANGETIMES, com_size, None
-    
     G_seed = int(rng.integers(1, 2**32))
     T_seed = int(rng.integers(1, 2**32))
     ind_sampling_seed = int(rng.integers(1, 2**32))
@@ -45,13 +37,11 @@ def sample_parameters(sim_id):
              "T_seed": T_seed,
              "ind_sampling_seed": ind_sampling_seed}
     
-    seeds["retries"] = rng.integers(1, 2**32, size=30).tolist() # a list of 30 fallback seeds
-    
     return theta, SAMPLE_SIZE, CHANGETIMES, com_size, seeds
 
 
 def log_writer(error_type, master_seed, sim_id, theta, seeds=None):
-    mu, N0, N1, N2 = 10**theta
+    mu, N0, N1, N2, N3, N4, N5 = 10**theta
     
     if seeds is None:
         seeds = {}
@@ -68,6 +58,9 @@ def log_writer(error_type, master_seed, sim_id, theta, seeds=None):
                      N0,
                      N1,
                      N2,
+                     N3,
+                     N4,
+                     N5,
                      
                      seeds.get("G_seed"),
                      seeds.get("T_seed"),

@@ -2,17 +2,16 @@ import copy
 import numpy as np
 import ecophylo
 from ecophylo.phylogen import toPhylo
-from forestsize.parameters import sample_parameters, log_writer, MASTER_SEED, SAMPLE_SIZE
+from forestsize.parameters import sample_parameters, log_writer, MASTER_SEED, SAMPLE_SIZE, TMRCA_MAX, gen_time
 
+
+class RejectedTMRCA(Exception):
+    pass
 
 def genealogy(sim_id):
     
     theta, sample_size, changetimes, com_size, seeds = sample_parameters(sim_id)
-    
-    if theta is None or com_size is None:
-        # No need to call log_writer as it was already called in parameters.py
-        return None, None, None
-    
+
     try:
         G = ecophylo.simulate(
             samples = sample_size,
@@ -24,36 +23,24 @@ def genealogy(sim_id):
             seed = seeds["G_seed"],
             verbose = False)
         
+        _, tmrca = G.get_farthest_leaf()
+        tmrca_years = float(tmrca) * gen_time
+        
+        if not np.isfinite(tmrca_years) or tmrca_years < 0:
+            raise ValueError("Invalid TMRCA")
+        
     except Exception as error:
         
-        last_error = error
+        log_writer(
+            error_type= f'Genealogy error : {error}',
+            master_seed = MASTER_SEED,
+            sim_id = sim_id,
+            theta = theta,
+            seeds = seeds)
+        raise
         
-        while seeds["retries"]:
-            G_seed = seeds["retries"].pop(0)
-            try:
-                G = ecophylo.simulate(
-                    samples = sample_size,
-                    deme_sizes = com_size,
-                    mu = 10**theta[0],
-                    changetimes = changetimes,
-                    spmodel = "genealogy",
-                    tau = 0,
-                    seed = int(G_seed),
-                    verbose = False)
-                
-                seeds["G_seed"] = int(G_seed)
-                break
-            
-            except Exception as retry_error:
-                last_error = retry_error
-        else:
-            log_writer(
-                error_type= f'Genealogy error : {last_error}',
-                master_seed = MASTER_SEED,
-                sim_id = sim_id,
-                theta = theta,
-                seeds = seeds)
-            raise RuntimeError("All genealogy retries failed") from last_error
+    if tmrca_years > TMRCA_MAX:
+        raise RejectedTMRCA(f"Simulation {sim_id}: TMRCA = {tmrca_years:.2f} years")
     
     return theta, G, seeds
 
@@ -61,10 +48,6 @@ def genealogy(sim_id):
 def speciation(sim_id):
     
     theta, G, seeds = genealogy(sim_id)
-    
-    if G is None:
-        # No need to call log_writer as it was already called in genealogy()
-        return theta, None, None, seeds
     
     try:
         T = toPhylo(
@@ -74,33 +57,18 @@ def speciation(sim_id):
             spmodel = "loose",
             seed = seeds["T_seed"])
         
+        if T is None:
+            raise RuntimeError("No speciation tree")
+        
     except Exception as error:
         
-        last_error = error
-        
-        while seeds["retries"]:
-            T_seed = seeds["retries"].pop(0)
-            try:
-                T = toPhylo(
-                    tree = copy.deepcopy(G),
-                    mu = 10**theta[0],
-                    tau = 0,
-                    spmodel = "loose",
-                    seed = int(T_seed))
-                
-                seeds["T_seed"] = int(T_seed)
-                break
-            
-            except Exception as retry_error:
-                last_error = retry_error
-        else:
-            log_writer(
-                error_type = f'Speciation error : {last_error}',
-                master_seed = MASTER_SEED,
-                sim_id = sim_id,
-                theta = theta,
-                seeds = seeds)
-            raise RuntimeError("All phylogenies retries failed") from last_error
+        log_writer(
+            error_type = f'Speciation error : {error}',
+            master_seed = MASTER_SEED,
+            sim_id = sim_id,
+            theta = theta,
+            seeds = seeds)
+        raise
     
     return theta, G, T, seeds
 
@@ -109,48 +77,22 @@ def SumStat(sim_id):
 
     theta, G, T, seeds = speciation(sim_id)
 
-    if T is None:
-        raise RuntimeError(f"Simulation {sim_id}: no speciation tree")
+    try:
+        if any(a < 1 or a > SAMPLE_SIZE for a in ecophylo.getAbund(T)):
+            raise ValueError("Invalid Abundance")
 
-    while True:
+        SAD = ecophylo.getSAD(T, method="exact")
+        LTT = np.array(ecophylo.getLTT(T).get("age"), dtype=np.float64)
 
-        try:
-            if any(a < 1 or a > SAMPLE_SIZE for a in ecophylo.getAbund(T)):
-                raise ValueError("Invalid Abundance")
+    except Exception as error:
 
-            SAD = ecophylo.getSAD(T, method="exact")
-            LTT = np.array(ecophylo.getLTT(T).get("age"), dtype=np.float64)
+        log_writer(
+            error_type=f"SumStat error after retries: {error}",
+            master_seed=MASTER_SEED,
+            sim_id=sim_id,
+            theta=theta,
+            seeds=seeds)
 
-            return theta, SAD, LTT, seeds #, G, T,
-
-        except Exception as error:
-            last_error = error
-
-        # Rebuild T using the remaining retry seeds
-        while seeds["retries"]:
-
-            T_seed = int(seeds["retries"].pop(0))
-
-            try:
-                T = toPhylo(
-                    tree=copy.deepcopy(G),
-                    mu=10**theta[0],
-                    tau=0,
-                    spmodel="loose",
-                    seed=T_seed)
-
-                seeds["T_seed"] = T_seed
-                break
-
-            except Exception as retry_error:
-                last_error = retry_error
-
-        else:
-            log_writer(
-                error_type=f"SumStat error after retries: {last_error}",
-                master_seed=MASTER_SEED,
-                sim_id=sim_id,
-                theta=theta,
-                seeds=seeds)
-
-            raise RuntimeError("All SumStat retries failed") from last_error
+        raise
+        
+    return theta, SAD, LTT, seeds
