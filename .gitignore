@@ -1,6 +1,9 @@
 # Python-generated files
 __pycache__/
 *.py[oc]
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
 build/
 dist/
 wheels/
@@ -8,6 +11,9 @@ wheels/
 
 # Virtual environments
 .venv
+.venv_backup_*/
+.venv-cuda-test/
+venv/
 
 # Logs
 bench_err.txt
@@ -16,9 +22,15 @@ slurm-*.out
 slurm-*.err
 .venv-amd/
 wandb/
+*.wandb
+wandb-debug.log
+wandb-debug-internal.log
 
 # Trained models
 *.pt
+*.pth
+*.ckpt
+checkpoints/
 
 # Effective prior
 effective_prior*.npy
@@ -27,3 +39,10 @@ theta_standardization.npz
 
 # Weights & Biases artifacts
 artifacts/
+
+# Outputs
+bashout/
+slurm-*.out
+export_*/
+forestsize_results_*
+forestsize_workers_*
