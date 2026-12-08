@@ -19,7 +19,7 @@ dependencies = [
     "pympler>=1.1",
     "sbi>=0.27.0",
     "scipy>=1.18.1",
-    "torch>=2.14.0",
+    "torch==2.14.0+cu126",
     "torchsummary>=1.5.1",
     "wandb>=0.31.2",
 ]
@@ -33,8 +33,14 @@ build-backend = "uv_build"
 
 [tool.uv.sources]
 ecophylo = { git = "https://github.com/ImEvolutiON/ecophylo.git", branch = "ecophylo-paraphyletic" }
+torch = { index = "pytorch-cu126" }
 
 [dependency-groups]
 dev = [
     "spyder-kernels==3.1.*",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
