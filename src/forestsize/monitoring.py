@@ -121,11 +121,15 @@ class ResourceMonitor:
     CPU and pressure rates use elapsed wall time between batch snapshots.
     """
 
-    def __init__(self, interval=10.0):
-        if interval <= 0:
-            raise ValueError("interval must be positive")
+    def __init__(self, interval=10.0, *, pss_interval=30.0, process=None):
+        if interval <= 0 or pss_interval <= 0:
+            raise ValueError("monitoring intervals must be positive")
         self.interval = float(interval)
-        self.process = psutil.Process()
+        self.process = psutil.Process() if process is None else process
+        self.pss_interval = float(pss_interval)
+        self._pss_sample = {}
+        self._pss_at = None
+        self._pss_duration = None
         self.directory, self.mount = _slurm_step_cgroup()
         self.source = "slurm_step_cgroup_v2" if self.directory else "psutil_process_tree"
         self.allocated = _cpu_affinity(self.process)
@@ -164,6 +168,8 @@ class ResourceMonitor:
             "resource_monitor_cgroup": str(self.directory) if self.directory else None,
             "resource_monitor_cpu_capacity": self.capacity,
             "resource_monitor_memory_unit": "MiB",
+            "resource_monitor_pss_interval_seconds": self.pss_interval,
+            "resource_monitor_pss_scope": "process_tree" if not self.directory else None,
         }
 
     def _process_tree(self):
@@ -172,13 +178,16 @@ class ResourceMonitor:
         CPU is a lower bound when children exit between samples. PID plus
         creation time prevents accidentally attributing a reused PID's CPU.
         """
+        tree_ok = True
         try:
             children = self.process.children(recursive=True)
         except (psutil.Error, OSError):
             children = []
+            tree_ok = False
+        processes = [self.process, *children]
         rss = 0
         current = {}
-        for process in [self.process, *children]:
+        for process in processes:
             try:
                 with process.oneshot():
                     key = (process.pid, process.create_time())
@@ -195,7 +204,35 @@ class ResourceMonitor:
             except (psutil.Error, OSError):
                 continue
         self._seen_cpu.update(current)
-        return rss, len(current), self._tree_cpu
+        if (self._pss_at is None
+                or time.monotonic() - self._pss_at >= self.pss_interval
+                or len(processes) != self._pss_sample.get("pss_expected")):
+            started = time.monotonic()
+            pss = uss = covered = 0
+            snapshot = {"pss_expected": len(processes)}
+            for process in processes:
+                try:
+                    info = process.memory_full_info()
+                    private, proportional = info.uss, info.pss
+                    if process.pid == self.process.pid:
+                        snapshot.update(main_pss=proportional, main_uss=private)
+                    pss += proportional
+                    uss += private
+                    covered += 1
+                except (psutil.Error, OSError, AttributeError, NotImplementedError):
+                    continue
+            snapshot["pss_covered"] = covered
+            snapshot["pss_complete"] = int(tree_ok and covered == len(processes))
+            if snapshot["pss_complete"]:
+                snapshot.update(tree_pss=pss, tree_uss=uss)
+            self._pss_at = time.monotonic()
+            self._pss_duration = self._pss_at - started
+            self._pss_sample = snapshot
+        result = dict(self._pss_sample)
+        result.update(tree_rss=rss, processes=len(current), cpu=self._tree_cpu,
+                      pss_age=time.monotonic() - self._pss_at,
+                      pss_duration=self._pss_duration)
+        return result
 
     def _sample(self):
         sample = {"time": time.monotonic()}
@@ -220,10 +257,13 @@ class ResourceMonitor:
                 if key in events:
                     sample[key] = events[key]
         else:
-            rss, count, cpu = self._process_tree()
-            sample.update(tree_rss=rss, processes=count, cpu=cpu)
+            sample.update(self._process_tree())
+            try:
+                sample["node_available"] = psutil.virtual_memory().available
+            except (psutil.Error, OSError):
+                pass
         sample = {key: value for key, value in sample.items() if value is not None}
-        for key in ("main_rss", "ram", "ram_peak", "tree_rss"):
+        for key in ("main_rss", "ram", "ram_peak", "tree_rss", "main_pss", "main_uss", "tree_pss", "tree_uss"):
             if key in sample:
                 self._peaks[key] = max(self._peaks.get(key, 0), sample[key])
         return sample
@@ -255,14 +295,30 @@ class ResourceMonitor:
         result = {"cpu/allocated": self.allocated, "cpu/capacity": self.capacity}
         for key, name in (("main_rss", "main_process_rss"),
                           ("ram", "ram_current"), ("ram_peak", "ram_peak"),
-                          ("tree_rss", "process_tree_rss")):
+                          ("tree_rss", "process_tree_rss"),
+                          ("tree_pss", "process_tree_pss"),
+                          ("tree_uss", "process_tree_uss"),
+                          ("main_pss", "main_process_pss"),
+                          ("main_uss", "main_process_uss"),
+                          ("node_available", "node_available")):
             if key in now:
                 result[f"memory/{name}_MB"] = now[key] / MIB
         for key, name in (("main_rss", "main_process_peak_rss"),
                           ("ram", "ram_sampled_peak"),
-                          ("tree_rss", "process_tree_sampled_peak_rss")):
+                          ("tree_rss", "process_tree_sampled_peak_rss"),
+                          ("tree_pss", "process_tree_sampled_peak_pss"),
+                          ("tree_uss", "process_tree_sampled_peak_uss"),
+                          ("main_pss", "main_process_sampled_peak_pss"),
+                          ("main_uss", "main_process_sampled_peak_uss")):
             if key in peaks:
                 result[f"memory/{name}_MB"] = peaks[key] / MIB
+        for key, name in (("pss_age", "pss_sample_age_seconds"),
+                          ("pss_duration", "pss_sample_duration_seconds"),
+                          ("pss_expected", "pss_processes_expected"),
+                          ("pss_covered", "pss_processes_measured"),
+                          ("pss_complete", "pss_sample_complete")):
+            if key in now:
+                result[f"memory/{name}"] = now[key]
         if self.limit is not None:
             result["memory/ram_limit_MB"] = self.limit / MIB
             if "ram" in now:
