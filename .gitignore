@@ -46,3 +46,4 @@ slurm-*.out
 export_*/
 forestsize_results_*
 forestsize_workers_*
+/results/

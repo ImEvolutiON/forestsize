@@ -1,7 +1,7 @@
 import torch
 import numpy as np
 
-from forestsize.parameters import SAMPLE_SIZE
+from forestsize.parameters import LTT_SIZE, SAD_SIZE
 
 class EncoderSAD(torch.nn.Module):
     """
@@ -18,10 +18,9 @@ class EncoderSAD(torch.nn.Module):
     def __init__(self):
         super().__init__()
         
-        self.fc1 = torch.nn.Linear(SAMPLE_SIZE, 64)
+        self.fc1 = torch.nn.Linear(SAD_SIZE, 64)
         self.fc2 = torch.nn.Linear(64, 64)
-        self.fc3 = torch.nn.Linear(64, 64)
-        
+        self.fc3 = torch.nn.Linear(64, 64)    
         self.act = torch.nn.ReLU()
         
     def forward(self, x):
@@ -54,15 +53,16 @@ class EncoderLTT(torch.nn.Module):
         self.conv3 = torch.nn.Conv1d(16, 32, kernel_size=5)
         
         # Compute output length
-        length = SAMPLE_SIZE
+        length = LTT_SIZE
         for _ in range(n_layer):
-            length = (length - ker_size+1) // 2
+            length = length - ker_size+1
+            length = (length+1) // 2
         
         self.fc1 = torch.nn.Linear(4*n_hidden*length, 100)
         self.fc2 = torch.nn.Linear(100, 64)
         
         self.act = torch.nn.ReLU()
-        self.pool = torch.nn.AvgPool1d(kernel_size=2)
+        self.pool = torch.nn.AvgPool1d(kernel_size=2, ceil_mode=True)
         self.dropout = torch.nn.Dropout(0.01)
         
         
@@ -94,10 +94,12 @@ class EncoderLTT(torch.nn.Module):
         return x
 
 class EncoderT(torch.nn.Module):
+    # Should be GNN with global pooling from Leroy et al 2026
     pass
 
-class EncoderG(torch.nn.Module):
-    # Ici soit un NN pour apprendre G, soit directement l'oracle distribution des temps de coalescence
+class EncoderAgeAbund(torch.nn.Module):
+    # Need better implementation source
+    # Should be implemented later, after other encoder revisions
     pass
 
 class ConcatFeatures(torch.nn.Module):

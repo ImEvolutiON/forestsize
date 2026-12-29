@@ -1,30 +1,30 @@
-import copy
 import numpy as np
 import ecophylo
-from ecophylo.phylogen import toPhylo
-from forestsize.parameters import sample_parameters, log_writer, MASTER_SEED, SAMPLE_SIZE, TMRCA_MAX, gen_time
+from forestsize.parameters import (sample_parameters, log_writer, MASTER_SEED,
+                                   SAMPLE_SIZE, SAD_SIZE, SAD_BASE, TMRCA_MAX,
+                                   GEN_TIME, LTT_GRID)
 
 
 class RejectedTMRCA(Exception):
     pass
 
-def genealogy(sim_id):
+
+
+def genealogy(sim_id, master_seed=MASTER_SEED):
     
-    theta, sample_size, changetimes, com_size, seeds = sample_parameters(sim_id)
+    theta, sample_size, changetimes, com_size, seeds = sample_parameters(sim_id, master_seed=master_seed)
 
     try:
         G = ecophylo.simulate(
             samples = sample_size,
             deme_sizes = com_size,
-            mu = 10**theta[0],
             changetimes = changetimes,
-            spmodel = "genealogy",
-            tau = 0,
+            speciation_initiation = 10**theta[0],
+            species_definition = "genealogy",
             seed = seeds["G_seed"],
             verbose = False)
         
-        _, tmrca = G.get_farthest_leaf()
-        tmrca_years = float(tmrca) * gen_time
+        tmrca_years = G.time(G.root) * GEN_TIME
         
         if not np.isfinite(tmrca_years) or tmrca_years < 0:
             raise ValueError("Invalid TMRCA")
@@ -33,7 +33,7 @@ def genealogy(sim_id):
         
         log_writer(
             error_type= f'Genealogy error : {error}',
-            master_seed = MASTER_SEED,
+            master_seed = master_seed,
             sim_id = sim_id,
             theta = theta,
             seeds = seeds)
@@ -45,16 +45,16 @@ def genealogy(sim_id):
     return theta, G, seeds
 
 
-def speciation(sim_id):
+def speciation(sim_id, master_seed=MASTER_SEED):
     
-    theta, G, seeds = genealogy(sim_id)
-    
+    theta, G, seeds = genealogy(sim_id, master_seed=master_seed)
+        
     try:
-        T = toPhylo(
-            tree = copy.deepcopy(G),
-            mu = 10**theta[0],
-            tau = 0,
-            spmodel = "loose",
+        T = ecophylo.toPhylo(
+            G = G,
+            speciation_model="point",
+            speciation_initiation = 10**theta[0],
+            species_definition = "loose",
             seed = seeds["T_seed"])
         
         if T is None:
@@ -64,7 +64,7 @@ def speciation(sim_id):
         
         log_writer(
             error_type = f'Speciation error : {error}',
-            master_seed = MASTER_SEED,
+            master_seed = master_seed,
             sim_id = sim_id,
             theta = theta,
             seeds = seeds)
@@ -73,26 +73,48 @@ def speciation(sim_id):
     return theta, G, T, seeds
 
 
-def SumStat(sim_id):
+def SumStat(sim_id, *, return_G=False, master_seed = MASTER_SEED):
 
-    theta, G, T, seeds = speciation(sim_id)
+    theta, G, T, seeds = speciation(sim_id, master_seed=master_seed)
 
     try:
-        if any(a < 1 or a > SAMPLE_SIZE for a in ecophylo.getAbund(T)):
-            raise ValueError("Invalid Abundance")
-
-        SAD = ecophylo.getSAD(T, method="exact")
-        LTT = np.array(ecophylo.getLTT(T).get("age"), dtype=np.float64)
-
+        
+        abund = ecophylo.getAbund(T, samples=SAMPLE_SIZE)
+        
+        if any(a < 1 for a in abund):
+            raise ValueError("Invalid abundance")
+            
+        # AgeAbund = np.empty((len(abund), 2), dtype=np.float64)
+        # AgeAbund[:, 0] = abund
+        
+        # for i, tip in enumerate(T.iter_leaves()):
+        #     AgeAbund[i, 1] = tip.dist
+        # if not np.isfinite(AgeAbund[:, 1]).all() or np.any(AgeAbund[:, 1] < 0):
+        #     raise ValueError("Invalid terminal branch length")
+        
+        SAD = ecophylo.getSAD(T, method="binned", base=SAD_BASE).astype(dtype=np.uint16, copy=False)
+        
+        if SAD.shape != (SAD_SIZE,):
+            raise ValueError("Wrong output shape for SAD")
+        
+        curve = ecophylo.getLTT(T)
+        events = np.diff(curve["lineages"], prepend=1)
+        LTT, _ = np.histogram(curve["age"], bins=LTT_GRID, weights=events)
+        
+        if LTT.sum() != len(abund) - 1:
+            raise ValueError("Invalid events")
+        LTT = LTT.astype(np.uint16, copy=False)
+        
     except Exception as error:
 
         log_writer(
             error_type=f"SumStat error after retries: {error}",
-            master_seed=MASTER_SEED,
+            master_seed=master_seed,
             sim_id=sim_id,
             theta=theta,
             seeds=seeds)
 
         raise
-        
-    return theta, SAD, LTT, seeds
+    if return_G:
+        return theta, SAD, LTT, G
+    return theta, SAD, LTT

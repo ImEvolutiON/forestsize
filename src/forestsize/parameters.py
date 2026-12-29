@@ -4,27 +4,49 @@ import sys
 
 
 MASTER_SEED = 123456
-SAMPLE_SIZE = 50000
+SAMPLE_SIZE = 46736
 time_slices = [[0, 21000, 3.3e6, 13.9e6, 33.7e6, 66e6]] # time slices are recovered from climate houses
-gen_time = 52
-CHANGETIMES = (np.array(time_slices) / gen_time).tolist()
+GEN_TIME = 52
+CHANGETIMES = (np.array(time_slices, dtype=np.float64) / GEN_TIME).tolist()
 TMRCA_MAX = 250_000_000.0
 
+n_min = np.log10(SAMPLE_SIZE+1)
 n_max = np.log10(17.8e6 * 262900) # SAm surface * density of trees
 n_max_past = n_max # Let's say that limit sup stayed the same
+n5_max = np.log10(1e7)
+mu_min = -7
+mu_max = -3
 
-def sample_parameters(sim_id):
+# SAD_SIZE dynamic definition
+SAD_BASE = 1.002
+_logs = np.log2(np.arange(1, SAMPLE_SIZE+1))/np.log2(SAD_BASE)
+SAD_SIZE = np.unique(np.ceil(_logs-4*np.spacing(_logs))).size
+del _logs
+
+# LTT_ grid definition
+LTT_BASE = 1.05
+_max_age = TMRCA_MAX / GEN_TIME
+_log_age = LTT_BASE ** np.arange(np.log(_max_age) / np.log(LTT_BASE))
+LTT_GRID = np.unique(np.r_[CHANGETIMES[0], _log_age, _max_age])
+LTT_SIZE = LTT_GRID.size - 1
+del _max_age, _log_age
+
+
+
+
+def sample_parameters(sim_id, *, master_seed=MASTER_SEED):
     
-    rng = np.random.default_rng(np.random.SeedSequence([MASTER_SEED, sim_id]))
+    rng = np.random.default_rng(np.random.SeedSequence([master_seed, sim_id]))
     
-    MU = rng.uniform(-12.0, -6.0)
+    MU = rng.uniform(mu_min, mu_max)
     
-    N0 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max) 
-    N1 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max_past)
-    N2 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max_past)
-    N3 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max_past)
-    N4 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max_past)
-    N5 = rng.uniform(np.log10(SAMPLE_SIZE+1), n_max_past)
+    N0 = rng.uniform(n_min, n_max) 
+    N1 = rng.uniform(n_min, n_max_past)
+    N2 = rng.uniform(n_min, n_max_past)
+    N3 = rng.uniform(n_min, n_max_past)
+    N4 = rng.uniform(n_min, n_max_past)
+    N5 = rng.uniform(n_min, n5_max)
+    # we set a limit for ancestral population near to root of angiosperms
     
     theta = np.array([MU, N0, N1, N2, N3, N4, N5], dtype = np.float64)
     

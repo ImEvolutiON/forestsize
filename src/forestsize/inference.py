@@ -1,42 +1,43 @@
-import sys
+import os
 import time
 import wandb
 import numpy as np
 import torch
 from itertools import batched
-from sbi.neural_nets import posterior_nn
+from sbi.neural_nets import posterior_nn, posterior_flow_nn
 from torch.utils.data import Dataset, DataLoader
 from forestsize.simulation import SumStat, RejectedTMRCA
-from forestsize.parameters import SAMPLE_SIZE, n_max, n_max_past, MASTER_SEED, TMRCA_MAX, gen_time
+from forestsize.parameters import (SAMPLE_SIZE, SAD_SIZE, SAD_BASE, mu_min,
+                                   mu_max, n_min, n_max, n_max_past, n5_max,
+                                   MASTER_SEED, TMRCA_MAX, GEN_TIME, LTT_BASE,
+                                   LTT_SIZE)
 from forestsize.encoders import EncoderSAD, EncoderLTT, ConcatFeatures
 from forestsize.monitoring import ResourceMonitor
-
+from pathlib import Path
 
 
 
 class SimDataset(Dataset):
-    def __init__(self, sim_ids):
+    def __init__(self, sim_ids, master_seed=MASTER_SEED):
+        self.master_seed = master_seed
         self.sim_ids = sim_ids
     def __len__(self):
         return len(self.sim_ids)
     def __getitem__(self, index):
         sim_id = self.sim_ids[index]
         
-        while True:
+        for _ in range(100): # max 100 retries
         
             try:
-                theta, SAD, LTT, seeds = SumStat(sim_id)
-                print(f"ACCEPTED : sim_id={sim_id}", file=sys.stdout, flush=True)  
-                return theta, SAD, LTT
+                sim_stats = SumStat(sim_id, master_seed=self.master_seed)
             
             except RejectedTMRCA as error:
-                print(f"REJECTED TMRCA: {error}", file=sys.stderr, flush=True)
+                sim_id += len(self.sim_ids)
                 
-            except Exception as error:
-                print(f"REJECTED simulation {sim_id} failed: {error}", file=sys.stderr, flush=True)
+                continue
                 
-            sim_id += len(self.sim_ids)
-
+            return (*sim_stats, sim_id)
+        raise RuntimeError(f"100 rejected genealogies for index={index}")
 
 
 
@@ -55,10 +56,59 @@ class EcoEvoModel(torch.nn.Module):
         loss = self.normalizing_flow.loss(theta, embedding).mean() # Mean NPE loss over the batch
         return loss  
        
+
+
+
+def build_models(device):
     
+    # Declare Builders
+    NPE_builder = posterior_nn(
+        model="maf_rqs",
+        z_score_theta="none", #standardised on prior distribution moments because on-the-fly
+        z_score_x="none",
+        hidden_features=50,   #default
+        num_transforms=5,     #default
+        num_bins=10)          #default
+    
+    FMPE_builder = posterior_flow_nn(
+        model="mlp",
+        z_score_theta="none",
+        z_score_x="none",
+        hidden_features=100,
+        num_layers=5)
+
+    builders = {"NPE": NPE_builder,
+                "FMPE": FMPE_builder}
+    
+    # Initialize dummy tensors
+    theta_init = torch.zeros((1, 7), device=device)
+
+    embSAD_init = torch.zeros((1, 64), device=device)
+    embLTT_init = torch.zeros((1, 64), device=device)
+    embSAD_joint_embLTT_init = torch.zeros((1, 128), device=device)
+    rawSAD_init = torch.zeros((1, SAD_SIZE), device=device)
+    rawSAD_joint_embLTT_init = torch.zeros((1, SAD_SIZE + 64), device=device)
+
+    # Store all NPE and FMPE models.
+    models = {}
+    
+    for method, builder in builders.items():
+        encoders = {
+            "embSAD": (EncoderSAD(), embSAD_init),
+            "embLTT": (EncoderLTT(), embLTT_init),
+            "embSAD_joint_embLTT": (ConcatFeatures(EncoderSAD(), EncoderLTT()), embSAD_joint_embLTT_init),
+            "rawSAD": (torch.nn.Identity(), rawSAD_init),
+            "rawSAD_joint_embLTT": (ConcatFeatures(torch.nn.Identity(), EncoderLTT()), rawSAD_joint_embLTT_init)}
+    
+        for name, (encoder, feature_init) in encoders.items():
+            estimator = builder(theta_init, feature_init)
+            models[f"{method}_{name}"] = EcoEvoModel(encoder, estimator).to(device)
+    
+    return models, builders
+                
 
 
-def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
+def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1, output_dir="results", master_seed=MASTER_SEED, profile_every=100, resume=False, checkpoint_every=100):
     
     if type(n_train) is not int or n_train < 1:
         raise ValueError("n_train must be a positive integer")
@@ -68,78 +118,115 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
         raise ValueError("n_workers must be a positive integer")
     if n_workers > 0 and (type(prefetch_factor) is not int or prefetch_factor < 1):
         raise ValueError("prefetch_factor must be positive when workers are used")
+    if type(master_seed) is not int or not 0 <= master_seed < 2**63:
+        raise ValueError("master_seed must be an integer")
+    if type(profile_every) is not int or profile_every < 0:
+        raise ValueError("profile_every must be a non-negative integer")
+    if type(checkpoint_every) is not int or checkpoint_every < 1:
+        raise ValueError("checkpoint_every must be a positive integer")
+        
+    run_dir = (Path(output_dir).expanduser().resolve()
+    / f"seed_{master_seed}")
     
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.manual_seed(MASTER_SEED)
+    if not resume:
+        run_dir.mkdir(parents=True, exist_ok=False)
     
-    # Declare encoders
-    Encoder_embSAD = EncoderSAD().to(device) # embSAD
+    print(f"Output directory: {run_dir}", flush=True)
     
-    Encoder_embSAD_joint_embLTT = EncoderSAD().to(device) # embSAD+embLTT
-    Encoder_embLTT_joint_embSAD = EncoderLTT().to(device) # embSAD+embLTT
-    Encoder_embSAD_joint_embLTT_concat = ConcatFeatures(Encoder_embSAD_joint_embLTT, Encoder_embLTT_joint_embSAD) # joint embSAD+embLTT
+    device = (torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu"))
+    torch.manual_seed(master_seed)
     
-    Encoder_rawSAD = torch.nn.Identity() # rawSAD alone
-    
-    Encoder_rawSAD_joint_embLTT = torch.nn.Identity() # rawSAD+embLTT
-    Encoder_embLTT_joint_rawSAD = EncoderLTT().to(device) # rawSAD+embLTT
-    Encoder_rawSAD_joint_embLTT_concat = ConcatFeatures(Encoder_rawSAD_joint_embLTT, Encoder_embLTT_joint_rawSAD) # joint rawSAD+embLTT
-    
-    # Declare NPE
-    NPE_builder = posterior_nn(
-        model="maf_rqs",
-        z_score_theta="none", #standardised on prior distribution moments because on-the-fly
-        z_score_x="none",
-        hidden_features=50,   #default
-        num_transforms=5,     #default
-        num_bins=10)          #default
-
-    theta_init = torch.zeros((1, 7), device=device)
-    embSAD_init = torch.zeros((1, 64), device=device)
-    embSAD_joint_embLTT_init = torch.zeros((1, 128), device=device)
-    rawSAD_init = torch.zeros((1, SAMPLE_SIZE), device=device)
-    rawSAD_joint_embLTT_init = torch.zeros((1, SAMPLE_SIZE + 64), device=device)
-
-    NPE_embSAD = NPE_builder(theta_init, embSAD_init).to(device)
-    NPE_embSAD_joint_embLTT = NPE_builder(theta_init, embSAD_joint_embLTT_init).to(device)
-    NPE_rawSAD = NPE_builder(theta_init, rawSAD_init).to(device)
-    NPE_rawSAD_joint_embLTT = NPE_builder(theta_init, rawSAD_joint_embLTT_init).to(device)
-    
-    # Declare joint models
-    EcoEvo_embSAD = EcoEvoModel(Encoder_embSAD, NPE_embSAD).to(device)
-    EcoEvo_embSAD_joint_embLTT = EcoEvoModel(Encoder_embSAD_joint_embLTT_concat, NPE_embSAD_joint_embLTT)
-    EcoEvo_rawSAD = EcoEvoModel(Encoder_rawSAD, NPE_rawSAD)
-    EcoEvo_rawSAD_joint_embLTT = EcoEvoModel(Encoder_rawSAD_joint_embLTT_concat, NPE_rawSAD_joint_embLTT)
+    # Build models
+    models, builders = build_models(device)
     
     # Optimizers
-    optim_embSAD = torch.optim.Adam(EcoEvo_embSAD.parameters(), lr=0.0005)
-    optim_embSAD_joint_embLTT = torch.optim.Adam(EcoEvo_embSAD_joint_embLTT.parameters(), lr=0.0005)
-    optim_rawSAD = torch.optim.Adam(EcoEvo_rawSAD.parameters(), lr=0.0005)
-    optim_rawSAD_joint_embLTT = torch.optim.Adam(EcoEvo_rawSAD_joint_embLTT.parameters(), lr=0.0005)
-    
+    optimizers = {name: torch.optim.Adam(model.parameters(), lr=0.0005) for name, model in models.items()}
+    # Start from the first simulation and batch by default.
+    n_accepted = 0
+    last_batch = 0
+
+    if resume:
+
+        # Load the latest complete checkpoint.
+        checkpoint = torch.load(
+            run_dir / "checkpoint.pt",
+            map_location="cpu",
+            weights_only=True
+        )
+
+        # Check the main training parameters.
+        if "settings" in checkpoint and checkpoint["settings"] != (
+            n_train, batch_size, master_seed
+        ):
+            raise ValueError(
+                "Keep the original n_train, batch_size and master_seed"
+            )
+
+        # Recover the position of the last completed batch.
+        n_accepted = checkpoint["n_accepted"]
+        last_batch = checkpoint["batch"]
+
+        # Restore each network and its corresponding optimizer.
+        for name, model in models.items():
+
+            model.load_state_dict(
+                checkpoint["models"][name]
+            )
+
+            optimizers[name].load_state_dict(
+                checkpoint["optimizers"][name]
+            )
+
+        # Release the checkpoint dictionary.
+        del checkpoint
+
+        print(
+            f"Resuming after batch {last_batch}, "
+            f"{n_accepted} simulations accepted"
+        )
+        
     # Standardise theta manually because data are simulated on demand, tech from sbi see documentation
     # + voir moyenne et écart-type de la loi uniforme
-    theta_mean = torch.tensor([(-12.0 - 6.0) / 2] + [(np.log10(SAMPLE_SIZE+1)+n_max)/2] + [(np.log10(SAMPLE_SIZE+1)+n_max_past)/2] * 5, dtype=torch.float64, device=device)
-    theta_std = torch.tensor([6.0, n_max - np.log10(SAMPLE_SIZE+1)] + [n_max_past - np.log10(SAMPLE_SIZE+1)] * 5, dtype=torch.float64, device=device) / np.sqrt(12)
+
+    theta_min = torch.tensor([mu_min] + [n_min]*6, dtype=torch.float64, device="cpu")
+    theta_max = torch.tensor([mu_max, n_max] + [n_max_past]*4 + [n5_max], dtype=torch.float64, device="cpu")
+    theta_mean = (theta_min + theta_max) / 2
+    theta_std = (theta_max - theta_min) / np.sqrt(12)
     
     run = wandb.init(
+    settings=wandb.Settings(x_disable_stats=True),
     project="forestsize",
-    name=f"MAF-RQS_{n_train}sim_{batch_size}batch_{n_workers}workers",
+    dir = str(run_dir),
+    name=f"NPE-FMPE_{master_seed}_{n_train}sim_{batch_size}batch_{n_workers}workers",
     config={
         "n_train": n_train,
         "batch_size": batch_size,
         "n_workers": n_workers,
         "prefetch_factor": prefetch_factor,
-        "master_seed": MASTER_SEED,
+        "master_seed": master_seed,
         "sample_size": SAMPLE_SIZE,
+        "sad_method": "binned",
+        "sad_size": SAD_SIZE,
+        "sad_base": SAD_BASE,
+        "ltt_base": LTT_BASE,
+        "ltt_size": LTT_SIZE,
+        "ltt_method": "binned",
         "tmrca_max": TMRCA_MAX,
-        "generation_time": gen_time,
+        "generation_time": GEN_TIME,
         "n_parameters": 7,
         "learning_rate": 0.0005,
-        "flow": "maf_rqs",
-        "hidden_features": 50,
-        "num_transforms": 5,
-        "num_bins": 10,
+        "models": list(models),
+        "NPE": {
+            "model": "maf_rqs",
+            "hidden_features": 50,
+            "num_transforms": 5,
+            "num_bins": 10
+        },
+        "FMPE": {
+            "model": "mlp",
+            "hidden_features": 100,
+            "num_layers": 5
+        },
         "z_score_theta": "manual_prior",
         "z_score_x": "none",
         "theta_mean": theta_mean.tolist(),
@@ -148,225 +235,268 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
         }
     )
         
-    EcoEvo_embSAD.train()
-    EcoEvo_embSAD_joint_embLTT.train()
-    EcoEvo_rawSAD.train()
-    EcoEvo_rawSAD_joint_embLTT.train()
+    for model in models.values():
+        model.train()
     
     # Initiate Datasets
     train_ids = range(n_train)
     
-    train_dataset = SimDataset(train_ids)
+    train_dataset = SimDataset(train_ids, master_seed=master_seed)
     
-    monitor = ResourceMonitor(interval=10.0)
-    run.config.update(monitor.config)
+    resources = {}
+
+    monitor = ResourceMonitor(device, profile_every) if profile_every else None
+
+    run.config.update({
+        "profile_every": profile_every,
+        "track_memory": monitor is not None and monitor.track_memory,
+        "resource_source": monitor.source if monitor else "disabled",
+    })
     
     train_loader = batched(
             DataLoader(
                 train_dataset,
                 batch_size=None,
                 num_workers=n_workers,
-                shuffle=False,
+                sampler=range(n_accepted, n_train),
                 collate_fn=tuple,
                 prefetch_factor=prefetch_factor if n_workers > 0 else None),
             batch_size
             )
     
     # Accepted
-    n_accepted = 0
-    prior_store = np.lib.format.open_memmap("effective_prior.npy", mode="w+", dtype=np.float64, shape=(n_train, 7))
+    start_count = n_accepted
+    elapsed_time = 0.0
+    mode = "r+" if resume else "w+"
+    
+    prior_store = np.lib.format.open_memmap(run_dir/"effective_prior.npy", mode=mode, dtype=np.float64, shape=(n_train, 7))
+    id_store = np.lib.format.open_memmap(run_dir/"sim_ids.npy", mode=mode, dtype=np.int64, shape=(n_train,))
+    sad_store = np.lib.format.open_memmap(run_dir/"SAD.npy", mode=mode, dtype=np.uint16, shape=(n_train, SAD_SIZE))
+    ltt_store = np.lib.format.open_memmap(run_dir/"LTT.npy", mode=mode, dtype=np.uint16, shape=(n_train, LTT_SIZE))
+    
+    if prior_store.shape != (n_train, 7) or id_store.shape != (n_train,):
+        raise ValueError("Incompatible training size")
+
+    if sad_store.shape != (n_train, SAD_SIZE) or ltt_store.shape != (n_train, LTT_SIZE):
+        raise ValueError("Incompatible SAD or LTT size")
+
+    np.save(run_dir / "n_accepted.npy", np.int64(n_accepted))
     
     # Batch
     
     cumulative_wait = 0.0
     cumulative_batch_time = 0.0
     
-    with monitor:
-        training_started_at = time.perf_counter()
-        batch_wait_started_at = time.perf_counter()
-        for batch_number, batch in enumerate(train_loader, start=1):
+    training_started_at = time.perf_counter()
+    batch_wait_started_at = time.perf_counter()
+    for batch_number, batch in enumerate(train_loader, start=last_batch + 1):
+        
+        profile = monitor is not None and (
+            batch_number == 1
+            or batch_number % profile_every == 0
+            or n_accepted + len(batch) == n_train
+        )
+        
+        batch_wait = time.perf_counter() - batch_wait_started_at
+        batch_training_started_at = time.perf_counter()
+        
+        # Data curations
+        theta, train_SAD, train_LTT, accepted_ids = zip(*batch) # train_G, train_T,
+            # transforms the list batch = 
+            # [(theta_1, G_1, T_1, SAD_1, LTT_1),
+            #  (theta_2, G_2, T_2, SAD_2, LTT_2),
+            #  ...]
+            #
+            # into tuples grouped by information level
+            # theta = (theta_1, theta_2, ...)
+            # SAD = (SAD_1, SAD_2, ...)
+            # LTT = (LTT_1, LTT_2, ...)
+        
+        # Data curation
+        
+        sad_counts = np.stack(train_SAD)
+        ltt_counts = np.stack(train_LTT)
+        
+        train_SAD = torch.as_tensor(
+            sad_counts,
+            dtype=torch.float32,
+            device=device)
+            # each SAD_i NumPy array of shape (SAD_SIZE,)
+            # np.stack(SAD) combines them into a single array of shape
+            # (batch_size, SAD_SIZE) with one simulation per row
+            # Then convertion to tensor
+        train_SAD = torch.log1p(train_SAD)
+        
+        theta64 = np.stack(theta).astype(np.float64, copy=False)
+        theta = torch.as_tensor(theta64, dtype=torch.float64, device="cpu")
+        theta_scaled = ((theta - theta_mean) / theta_std).float().to(device)
+        
+        train_LTT = torch.as_tensor(ltt_counts, dtype=torch.float32, device=device)
+        train_LTT = torch.log1p(train_LTT)
+        train_LTT = train_LTT.unsqueeze(1)
+        
+        inputs = {}
+        
+        for method in builders:
+            inputs[f"{method}_embSAD"] = train_SAD
+            inputs[f"{method}_embLTT"] = train_LTT
+            inputs[f"{method}_embSAD_joint_embLTT"] = (train_SAD, train_LTT)
+            inputs[f"{method}_rawSAD"] = train_SAD
+            inputs[f"{method}_rawSAD_joint_embLTT"] = (train_SAD, train_LTT)
+        
+        losses = {}
+        model_metrics = {}
+        
+        for name, model in models.items():
+            optimizer = optimizers[name]
             
-            batch_wait = time.perf_counter() - batch_wait_started_at
-            batch_training_started_at = time.perf_counter()
+            if profile:
+                monitor.start_model()
+
+            loss = model(theta_scaled, inputs[name])
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Invalid {name} loss at batch {batch_number}")
+            loss.backward()
+            optimizer.step()
             
-            # Data curations
-            theta, train_SAD, train_LTT = zip(*batch) # train_G, train_T,
-                # transforms the list batch = 
-                # [(theta_1, G_1, T_1, SAD_1, LTT_1),
-                #  (theta_2, G_2, T_2, SAD_2, LTT_2),
-                #  ...]
-                #
-                # into tuples grouped by information level
-                # theta = (theta_1, theta_2, ...)
-                # SAD = (SAD_1, SAD_2, ...)
-                # T = (T_1, T_2, ...)
+            if profile:
+                model_metrics.update(monitor.end_model(name))
+                
+            losses[f"train/loss_{name}"] = loss.item()
             
-            # Data curation
-            train_SAD = torch.as_tensor(
-                np.stack(train_SAD),
-                dtype=torch.float32, #INT ??????
-                device=device)
-                # each SAD_i NumPy array of shape (SAMPLE_SIZE,)
-                # np.stack(SAD) combines them into a single array of shape
-                # (batch_size, SAMPLE_SIZE) with one simulation per row
-                # Then convertion to tensor
-            train_SAD = torch.log1p(train_SAD)
+            optimizer.zero_grad(set_to_none=True)
             
-            theta64 = np.stack(theta).astype(np.float64, copy=False)
-            theta = torch.as_tensor(theta64, dtype=torch.float64, device=device)
-            theta_scaled = ((theta-theta_mean)/theta_std).float()
-    
-            train_LTT_padded = np.zeros((len(train_LTT), SAMPLE_SIZE), dtype=np.float32)
-            for line, ltt in enumerate(train_LTT):
-                train_LTT_padded[line, :len(ltt)] = np.log1p(ltt) # we fill each full-0 line in LTT_padded
-                                                            # with a log1p(ltt) going from first date
-                                                            # to len(ltt) and keeping full-0 padding
-                                                            
-            train_LTT = torch.as_tensor(
-                train_LTT_padded,
-                dtype=torch.float32,
-                device=device).unsqueeze(1)
+        end = n_accepted + len(batch)
+        prior_store[n_accepted:end] = theta64
+        id_store[n_accepted:end] = accepted_ids
+        sad_store[n_accepted:end] = sad_counts
+        ltt_store[n_accepted:end] = ltt_counts
+        n_accepted = end
+        
+        # Save periodically and after the last batch.
+        if batch_number % checkpoint_every == 0 or n_accepted == n_train:
+
+            # Save simulated data to disk.
+            prior_store.flush()
+            id_store.flush()
+            sad_store.flush()
+            ltt_store.flush()
+
+            # Store the current training state.
+            checkpoint = {
+                "batch": batch_number,
+                "n_accepted": n_accepted,
+                "settings": (n_train, batch_size, master_seed),
+                "models": {
+                    name: model.state_dict()
+                    for name, model in models.items()
+                },
+                "optimizers": {
+                    name: optimizer.state_dict()
+                    for name, optimizer in optimizers.items()
+                }
+            }
+
+            # Save the new checkpoint before replacing the previous one.
+            torch.save(checkpoint, run_dir / "checkpoint.tmp")
+
+            os.replace(
+                run_dir / "checkpoint.tmp",
+                run_dir / "checkpoint.pt"
+            )
+
+            # Update the number of saved simulations.
+            np.save(run_dir / "n_accepted.npy", np.int64(n_accepted))
             
-            # Pass batch_embSAD to models
-            optim_embSAD.zero_grad() # reset gradients
-            loss_embSAD = EcoEvo_embSAD(theta_scaled, train_SAD) # pass SAD -> EncoderSAD -> NPE loss by comparing embedded parameters to real standardised parameters
-            if not torch.isfinite(loss_embSAD):
-                raise RuntimeError(f"Invalid embSAD loss at batch {batch_number}")
-            loss_embSAD.backward() # compute gradient
-            optim_embSAD.step() # update weights of both networks
+        batch_training_time = (
+            time.perf_counter() - batch_training_started_at
+        )
+        
+        elapsed_time = time.perf_counter() - training_started_at
+        cumulative_wait += batch_wait
+        cumulative_batch_time += batch_wait + batch_training_time
+        
+        metrics = {
+            # Losses
+            **losses,
+            **model_metrics,
+        
+            # Progression
+            "train/n_accepted": n_accepted,
+            "train/batch_size": len(batch),
+            "train/progress": n_accepted / n_train,
+        
+            # Performances
+            "performance/batch_wait": batch_wait,
+            "performance/batch_training_time": batch_training_time,
+            "performance/batch_total_time":
+                batch_wait + batch_training_time,
             
-            # Pass batch_embSAD_embLTT_joint to models
-            optim_embSAD_joint_embLTT.zero_grad() # reset gradients
-            loss_embSAD_joint_embLTT = EcoEvo_embSAD_joint_embLTT(theta_scaled, (train_SAD, train_LTT)) # pass LTT -> EncoderLTT -> embedding (LTT) -> NPE posterior conditionned on embedding
-            if not torch.isfinite(loss_embSAD_joint_embLTT):
-                raise RuntimeError(f"Invalid embSAD_joint_embLTT loss at batch {batch_number}")
-            loss_embSAD_joint_embLTT.backward() # compute gradient
-            optim_embSAD_joint_embLTT.step() # update weights of both networks
+            "performance/batch_wait_fraction":
+                batch_wait / (batch_wait + batch_training_time),
             
-            # Pass batch_rawSAD to models
-            optim_rawSAD.zero_grad() # reset gradients
-            loss_rawSAD = EcoEvo_rawSAD(theta_scaled, train_SAD) # pass SAD -> EncoderSAD -> NPE loss by comparing embedded parameters to real standardised parameters
-            if not torch.isfinite(loss_rawSAD):
-                raise RuntimeError(f"Invalid rawSAD loss at batch {batch_number}")
-            loss_rawSAD.backward() # compute gradient
-            optim_rawSAD.step() # update weights of both networks
+            "performance/cumulative_wait_fraction":
+                cumulative_wait / cumulative_batch_time,
             
-            # Pass batch_rawSAD_embLTT_joint to models
-            optim_rawSAD_joint_embLTT.zero_grad() # reset gradients
-            loss_rawSAD_joint_embLTT = EcoEvo_rawSAD_joint_embLTT(theta_scaled, (train_SAD, train_LTT)) # pass LTT -> EncoderLTT -> embedding (LTT) -> NPE posterior conditionned on embedding
-            if not torch.isfinite(loss_rawSAD_joint_embLTT):
-                raise RuntimeError(f"Invalid rawSAD_joint_embLTT loss at batch {batch_number}")
-            loss_rawSAD_joint_embLTT.backward() # compute gradient
-            optim_rawSAD_joint_embLTT.step() # update weights of both networks
-            
-            end = n_accepted + len(batch)
-            prior_store[n_accepted:end] = theta64
-            n_accepted = end
-            
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            
-            batch_training_time = (
-                time.perf_counter() - batch_training_started_at
+            "performance/elapsed_time": elapsed_time,
+            "performance/simulations_per_second":
+                (n_accepted - start_count) / elapsed_time
+        }
+
+        theta_names = ["MU", "N0", "N1", "N2", "N3", "N4", "N5"]
+
+        for j, name in enumerate(theta_names):
+        
+            metrics[f"theta/mean_{name}"] = (
+                theta[:, j].mean().item()
+            )
+        
+            metrics[f"theta/std_{name}"] = (
+                theta[:, j].std(unbiased=False).item()
+            )
+        
+            metrics[f"theta_scaled/mean_{name}"] = (
+                theta_scaled[:, j].mean().item()
+            )
+        
+            metrics[f"theta_scaled/std_{name}"] = (
+                theta_scaled[:, j].std(unbiased=False).item()
             )
             
-            elapsed_time = time.perf_counter() - training_started_at
-            cumulative_wait += batch_wait
-            cumulative_batch_time += batch_wait + batch_training_time
             
-            metrics = {
-                # Losses
-                "train/loss_embSAD": loss_embSAD.item(),
-                "train/loss_embSAD_joint_embLTT":
-                    loss_embSAD_joint_embLTT.item(),
-                "train/loss_rawSAD": loss_rawSAD.item(),
-                "train/loss_rawSAD_joint_embLTT":
-                    loss_rawSAD_joint_embLTT.item(),
             
-                # Progression
-                "train/n_accepted": n_accepted,
-                "train/batch_size": len(batch),
-                "train/progress": n_accepted / n_train,
-            
-                # Performances
-                "performance/batch_wait": batch_wait,
-                "performance/batch_training_time": batch_training_time,
-                "performance/batch_total_time":
-                    batch_wait + batch_training_time,
-                
-                "performance/batch_wait_fraction":
-                    batch_wait / (batch_wait + batch_training_time),
-                
-                "performance/cumulative_wait_fraction":
-                    cumulative_wait / cumulative_batch_time,
-                
-                "performance/elapsed_time": elapsed_time,
-                "performance/simulations_per_second":
-                    n_accepted / elapsed_time
-            }
-    
-            theta_names = ["MU", "N0", "N1", "N2", "N3", "N4", "N5"]
-    
-            for j, name in enumerate(theta_names):
-            
-                metrics[f"theta/mean_{name}"] = (
-                    theta[:, j].mean().item()
-                )
-            
-                metrics[f"theta/std_{name}"] = (
-                    theta[:, j].std(unbiased=False).item()
-                )
-            
-                metrics[f"theta_scaled/mean_{name}"] = (
-                    theta_scaled[:, j].mean().item()
-                )
-            
-                metrics[f"theta_scaled/std_{name}"] = (
-                    theta_scaled[:, j].std(unbiased=False).item()
-                )
-                
-                
-                
-            if device.type == "cuda":
-    
-                metrics["memory/gpu_allocated_MB"] = (
-                    torch.cuda.memory_allocated(device) / 1024**2
-                )
-    
-                metrics["memory/gpu_reserved_MB"] = (
-                    torch.cuda.memory_reserved(device) / 1024**2
-                )
-    
-                metrics["memory/gpu_peak_allocated_MB"] = (
-                    torch.cuda.max_memory_allocated(device) / 1024**2
-                )
-    
-                metrics["memory/gpu_peak_reserved_MB"] = (
-                    torch.cuda.max_memory_reserved(device) / 1024**2
-                )
-    
-            # CPU and RAM monitoring
-            metrics.update(monitor.metrics(n_accepted))
-            
-            run.log(metrics, step=batch_number)
-            
-            batch_wait_started_at = time.perf_counter()
+        if profile:
+            resources = monitor.metrics(n_accepted - start_count)
+            metrics.update(resources)
+        
+        run.log(metrics, step=batch_number)
+        
+        batch_wait_started_at = time.perf_counter()
 
     # Final resource monitoring
     loop_wall_seconds = time.perf_counter() - training_started_at
-    end_resources = monitor.metrics(n_accepted)
+    end_resources = resources
     
     output_save_started_at = time.perf_counter()
     
     # Save effective prior
     prior_store.flush()
-    del prior_store
+    id_store.flush()
+    sad_store.flush()
+    ltt_store.flush()
 
-    np.save("n_accepted.npy", np.int64(n_accepted))
+    np.save(run_dir/"n_accepted.tmp.npy", np.int64(n_accepted))
+    os.replace(run_dir/"n_accepted.tmp.npy", run_dir/"n_accepted.npy")
+
+    del prior_store
+    del id_store
+    del sad_store
+    del ltt_store
 
     # Save standardization moments
     np.savez(
-        "theta_standardization.npz",
+        run_dir/"theta_standardization.npz",
+        master_seed=np.int64(master_seed),
         mean=theta_mean.cpu().numpy(),
         std=theta_std.cpu().numpy()
     )
@@ -374,17 +504,8 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
     # Save final trained models
     model_save_started_at = time.perf_counter()
     
-    torch.save(EcoEvo_embSAD.state_dict(),
-               "final_embSAD.pt")
-
-    torch.save(EcoEvo_embSAD_joint_embLTT.state_dict(),
-               "final_embSAD_joint_embLTT.pt")
-
-    torch.save(EcoEvo_rawSAD.state_dict(),
-               "final_rawSAD.pt")
-
-    torch.save(EcoEvo_rawSAD_joint_embLTT.state_dict(),
-               "final_rawSAD_joint_embLTT.pt")
+    for name, model in models.items():
+        torch.save(model.state_dict(), run_dir / f"final_{name}.pt")
     
     model_save_seconds = time.perf_counter() - model_save_started_at
     output_save_seconds = time.perf_counter() - output_save_started_at
@@ -393,20 +514,20 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
     artifact_prepare_started_at = time.perf_counter()
     
     artifact = wandb.Artifact(
-        name="forestsize-NPE-models",
+        name="forestsize-NPE-FMPE-models",
         type="model"
     )
-
+    
+    for name in models:
+        artifact.add_file(str(run_dir / f"final_{name}.pt"))
+    
     for filename in (
-        "final_embSAD.pt",
-        "final_embSAD_joint_embLTT.pt",
-        "final_rawSAD.pt",
-        "final_rawSAD_joint_embLTT.pt",
         "effective_prior.npy",
         "n_accepted.npy",
+        "sim_ids.npy",
         "theta_standardization.npz"
     ):
-        artifact.add_file(filename)
+        artifact.add_file(str(run_dir/filename))
 
     artifact_prepare_seconds = (
     time.perf_counter() - artifact_prepare_started_at
@@ -440,8 +561,6 @@ def ModelTraining(n_train=100, *, n_workers=0, batch_size=8, prefetch_factor=1):
     
     # W&B finalization
     finish_started_at = time.perf_counter()
-    
-    run.finish()
     
     print(
         f"WANDB_FINISH_SECONDS={time.perf_counter() - finish_started_at:.3f}",

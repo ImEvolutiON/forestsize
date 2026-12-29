@@ -22,6 +22,10 @@ TEST="test${INDEX}"
 DIR="$BASE/results/$ID/$TEST"
 N_TRAIN=1024
 BATCH_SIZE=32
+MASTER_SEED=135678
+PROFILE=1
+CHECKPOINT=8
+export N_TRAIN BATCH_SIZE MASTER_SEED PROFILE CHECKPOINT
 
 case "$INDEX" in
     1|9) WORKERS=24; PREFETCH=1 ;;
@@ -35,7 +39,8 @@ case "$INDEX" in
     *) echo "Unknown test: $INDEX" >&2; exit 2 ;;
 esac
 
-mkdir -p "$DIR"
+mkdir -p "$BASE/results/$ID"
+mkdir "$DIR"
 PHASE=setup
 START=$(date -Is)
 finish() {
@@ -47,10 +52,10 @@ finish() {
 }
 trap finish EXIT
 
-printf 'test\tworkers\tprefetch\tbatch_size\tn_train\tjob_id\tarray_id\tallocated_cpus\trequested_ram\n' > "$DIR/configuration.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t256G\n' \
+printf 'test\tworkers\tprefetch\tbatch_size\tn_train\tjob_id\tarray_id\tallocated_cpus\trequested_ram\tmaster_seed\tprofile_every\tcheckpoint_every\n' > "$DIR/configuration.tsv"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t256G\t%s\t%s\t%s\n' \
     "$TEST" "$WORKERS" "$PREFETCH" "$BATCH_SIZE" "$N_TRAIN" \
-    "$SLURM_JOB_ID" "$ID" "$SLURM_CPUS_PER_TASK" >> "$DIR/configuration.tsv"
+    "$SLURM_JOB_ID" "$ID" "$SLURM_CPUS_PER_TASK" "$MASTER_SEED" "$PROFILE" "$CHECKPOINT" >> "$DIR/configuration.tsv"
 
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export MPLBACKEND=Agg PYTHONUNBUFFERED=1
@@ -68,7 +73,7 @@ sha256sum pyproject.toml uv.lock > "$DIR/environment_sha256.txt"
 } > "$DIR/hardware.txt" 2>&1
 
 PHASE=preflight
-srun --job-name=preflight --kill-on-bad-exit=1 \
+srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --job-name=preflight --kill-on-bad-exit=1 \
     uv run --no-sync python - > "$DIR/preflight.out" 2> "$DIR/preflight.err" <<'PY'
 import os
 import torch
@@ -77,12 +82,12 @@ print('PyTorch:', torch.__version__)
 print('CUDA:', torch.version.cuda)
 print('sbi:', sbi.__version__)
 print('Available CPUs:', len(os.sched_getaffinity(0)))
-assert torch.__version__ == '2.14.0+cu126'
-assert sbi.__version__ == '0.27.0'
+from forestsize.parameters import SAD_SIZE, LTT_SIZE
+print('SAD / LTT:', SAD_SIZE, LTT_SIZE)
 assert torch.cuda.is_available(), 'CUDA unavailable'
 assert len(os.sched_getaffinity(0)) >= int(os.environ['SLURM_CPUS_PER_TASK'])
 print('GPU:', torch.cuda.get_device_name(0))
-x = torch.randn(2, 1, 50000, device='cuda')
+x = torch.randn(2, 1, LTT_SIZE, device='cuda')
 conv = torch.nn.Conv1d(1, 8, 5).cuda()
 conv(x).square().mean().backward()
 torch.cuda.synchronize()
@@ -92,23 +97,46 @@ PY
 PHASE=training
 cd "$DIR"
 echo "START $TEST workers=$WORKERS prefetch=$PREFETCH $(date -Is)"
-srun --job-name=training --kill-on-bad-exit=1 \
+T0=$(date +%s%N)
+srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --job-name=training --kill-on-bad-exit=1 \
     uv run --project "$REPO" --no-sync forestsize \
     --n-train "$N_TRAIN" \
     --batch-size "$BATCH_SIZE" \
     --n-workers "$WORKERS" \
     --prefetch-factor "$PREFETCH" \
+    --output-dir "$DIR" \
+    --master-seed "$MASTER_SEED" \
+    --checkpoint-every "$CHECKPOINT" \
+    --profile-every "$PROFILE" \
     > "$DIR/training.out" 2> "$DIR/training.err"
 
+echo "$(( $(date +%s%N) - T0 ))" > "$DIR/training_ns.txt"
 PHASE=verification
+cd "$DIR/seed_$MASTER_SEED"
 uv run --project "$REPO" --no-sync python - <<'PY'
+import os
 import numpy as np
-prior = np.load('effective_prior.npy')
-assert prior.shape == (1024, 7)
-assert np.isfinite(prior).all()
-assert np.load('n_accepted.npy').item() == 1024
-print('Prior and accepted count: OK')
+import torch
+from forestsize.parameters import SAD_SIZE, LTT_SIZE
+n, b, seed = [int(os.environ[k]) for k in ("N_TRAIN","BATCH_SIZE","MASTER_SEED")]
+def load(name):
+    return np.load(name + ".npy", mmap_mode="r")
+prior, ids, sad, ltt = map(load, ("effective_prior","sim_ids","SAD","LTT"))
+assert prior.shape == (n,7) and np.isfinite(prior).all()
+assert ids.shape == (n,) and np.array_equal(ids % n, np.arange(n))
+assert sad.shape == (n,SAD_SIZE) and ltt.shape == (n,LTT_SIZE)
+assert np.array_equal(sad.sum(1), ltt.sum(1)+1)
+assert np.load("n_accepted.npy").item() == n
+ck = torch.load("checkpoint.pt", map_location="cpu", weights_only=True)
+assert ck["settings"] == (n,b,seed) and ck["n_accepted"] == n
+assert ck["batch"] == (n+b-1)//b
+assert len(ck["models"]) == 10 and ck["models"].keys() == ck["optimizers"].keys()
+for name, state in ck["models"].items():
+    final = torch.load(f"final_{name}.pt", map_location="cpu", weights_only=True)
+    assert final.keys() == state.keys()
+    assert all(torch.equal(v, final[k]) for k,v in state.items())
+    assert {int(v["step"]) for v in ck["optimizers"][name]["state"].values()} == {ck["batch"]}
+print("Simulations, checkpoint and ten models OK")
 PY
 PHASE=completed
 echo "COMPLETED $TEST $(date -Is)"
-
